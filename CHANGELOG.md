@@ -2,6 +2,31 @@
 
 All notable changes to **Bookmark Bridge** are documented in this file.
 
+## [1.3.0] - 2026-11-19
+
+### Added
+
+- **Re-align Bookmarks with Current Code**: matches every bookmark against its
+  stored snippet and moves it back to the right line, for lists that drifted after
+  a large rewrite.
+- **Move a Bookmark to This Line…**: put the cursor where the bookmark belongs, run
+  the command, pick the bookmark — it is re-pointed at that line and its stored
+  snippet is refreshed, so manual repairs also survive future edits. The view
+  context menu offers the same as *Move Bookmark to Cursor Line*.
+- **Refresh Stored Snippets of All Bookmarks**: re-reads every bookmark's snippet
+  from the file on disk. Run it once after repairing a list by hand; it also fills
+  in snippets for bookmarks that never had one.
+- Automatic backups of the bookmarks JSON: a timestamped copy is written every five
+  minutes into `bookmarks-backups/` next to the file (newest 20 kept), so an
+  accidental mass deletion can be undone by hand.
+
+### Fixed
+
+- Bookmarks inside a rewritten block are no longer dropped. They are re-anchored to
+  the same code (matched by the stored snippet) or kept at the start of the block,
+  so editing a file — or letting an AI assistant rewrite it — no longer scrambles
+  the bookmark list.
+
 ## [1.2.0] - 2026-11-11
 
 ### Added

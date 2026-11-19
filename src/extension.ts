@@ -117,6 +117,30 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('codeBookmarks.toggleLabelDisplay', () => selectLabelDisplay(decorations)),
     vscode.commands.registerCommand('codeBookmarks.openPersistenceFile', () => openPersistenceFile()),
     vscode.commands.registerCommand('codeBookmarks.mergeFromFile', () => mergeFromPickedFile()),
+    vscode.commands.registerCommand('codeBookmarks.moveBookmarkToCursor', () => moveBookmarkToCursor()),
+    vscode.commands.registerCommand('codeBookmarks.moveBookmarkHere', (node?: BookmarkNode) =>
+      moveBookmarkHere(node)
+    ),
+    vscode.commands.registerCommand('codeBookmarks.refreshPreviews', async () => {
+      const result = await manager.refreshPreviews();
+      if (result.checked === 0) {
+        vscode.window.showInformationMessage('Bookmark Bridge: there are no bookmarks to update.');
+        return;
+      }
+      vscode.window.showInformationMessage(
+        `Bookmark Bridge: snippet updated for ${result.updated} bookmark(s), cleared for ${result.cleared}.`
+      );
+    }),
+    vscode.commands.registerCommand('codeBookmarks.realignBookmarks', async () => {
+      const result = await manager.realignWithFiles();
+      if (result.checked === 0) {
+        vscode.window.showInformationMessage('Bookmark Bridge: there are no bookmarks to re-align.');
+        return;
+      }
+      vscode.window.showInformationMessage(
+        `Bookmark Bridge: moved ${result.moved} bookmark(s); ${result.unmatched} could not be matched to their code.`
+      );
+    }),
     vscode.commands.registerCommand('codeBookmarks.revealNearestInTree', () => revealCurrentLineInTree(true)),
     vscode.commands.registerCommand('codeBookmarks._openBookmark', (node?: BookmarkNode) => {
       if (!node) {
@@ -450,6 +474,74 @@ async function mergeFromPickedFile(): Promise<void> {
 
   const result = manager.mergeBookmarks(fromFile);
   status(`Merged ${result.added} bookmark(s), ${result.updated} label(s) updated`);
+}
+
+/**
+ * Manual repair: moves one of the bookmarks of the current file onto the line the
+ * cursor is on, refreshing the snippet that is stored with it.
+ */
+async function moveBookmarkToCursor(): Promise<void> {
+  const editor = vscode.window.activeTextEditor;
+  if (!editor) {
+    vscode.window.showInformationMessage('Bookmark Bridge: open a file first.');
+    return;
+  }
+
+  const uri = editor.document.uri.toString();
+  const targetLine = editor.selection.active.line;
+  const candidates = manager.get(uri).filter((bookmark) => bookmark.line !== targetLine);
+  if (candidates.length === 0) {
+    vscode.window.showInformationMessage(
+      'Bookmark Bridge: there is no other bookmark in this file to move here.'
+    );
+    return;
+  }
+
+  const picked = await vscode.window.showQuickPick(
+    candidates.map((bookmark) => ({
+      label: bookmark.label || bookmark.preview || `Line ${bookmark.line + 1}`,
+      description: `Line:${bookmark.line + 1}`,
+      line: bookmark.line,
+    })),
+    {
+      title: `Move a bookmark to line ${targetLine + 1}`,
+      placeHolder: 'Pick the bookmark that belongs on this line',
+    }
+  );
+  if (!picked) {
+    return;
+  }
+
+  const preview = makePreview(editor.document.lineAt(targetLine).text);
+  if (manager.moveBookmark(uri, picked.line, targetLine, preview)) {
+    status(`Bookmark moved to line ${targetLine + 1}`);
+  } else {
+    vscode.window.showWarningMessage('Bookmark Bridge: the bookmark could not be moved.');
+  }
+}
+
+/** Tree action: moves the clicked bookmark onto the editor's cursor line. */
+function moveBookmarkHere(node?: BookmarkNode): void {
+  if (!node) {
+    return;
+  }
+  const editor = vscode.window.activeTextEditor;
+  if (!editor || editor.document.uri.toString() !== node.uri.toString()) {
+    vscode.window.showInformationMessage(
+      'Bookmark Bridge: put the cursor in that file first, then run this again.'
+    );
+    return;
+  }
+
+  const line = editor.selection.active.line;
+  const preview = makePreview(editor.document.lineAt(line).text);
+  if (manager.moveBookmark(node.uri.toString(), node.line, line, preview)) {
+    status(`Bookmark moved to line ${line + 1}`);
+  } else {
+    vscode.window.showInformationMessage(
+      `Bookmark Bridge: line ${line + 1} is the same line or already has a bookmark.`
+    );
+  }
 }
 
 async function editLabel(node: BookmarkNode): Promise<void> {

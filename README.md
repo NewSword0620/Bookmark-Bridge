@@ -58,7 +58,12 @@ Bookmark Bridge closes that loop:
 * One button switches the view between that grouping and a **flat list** of every
   bookmark (`path:line` next to each entry).
 * **Bookmarks survive edits**: line numbers follow inserted/removed lines and
-  file renames.
+  file renames. A bookmark inside a rewritten block is re-anchored to its code by
+  matching the stored snippet, so large edits (or an AI assistant rewriting a
+  file) do not scatter the list.
+* **Re-align Bookmarks with Current Code** repairs a list that drifted anyway.
+* **Automatic backups** of the JSON file (every 5 minutes, newest 20 kept in
+  `bookmarks-backups/`).
 * **Live JSON persistence**: bookmarks are mirrored to a JSON file in real time,
   watched for changes, so they survive reinstalls and can be hand-edited.
 * **Merge from any JSON file**: pick a bookmarks JSON file anywhere on disk,
@@ -76,6 +81,9 @@ Bookmark Bridge closes that loop:
 | List bookmarks (current file / all files) | `Ctrl+Alt+J` / `Ctrl+Alt+Shift+J` |
 | Choose the label display mode (hidden / hover / end of line / start of line) | `Ctrl+Alt+Shift+L` · `Cmd+Alt+Shift+L` |
 | Star / unstar a bookmark | inline star button in the view (right-click menu works too) |
+| Re-align bookmarks with the current code (after big rewrites) | command palette: `Re-align Bookmarks with Current Code` |
+| Move a bookmark to the line under the cursor | command palette: `Move a Bookmark to This Line…` (or right-click the bookmark → *Move Bookmark to Cursor Line*) |
+| Re-read the stored snippet of every bookmark | command palette: `Refresh Stored Snippets of All Bookmarks` (run once after repairing a list by hand) |
 | Remove bookmarks of the current file | *Bookmark Bridge* submenu in the editor context menu |
 
 Right-click in the editor → **Bookmark Bridge** to reach every action from a

@@ -3,5 +3,6 @@ out/
 *.vsix
 .DS_Store
 .vscode/bookmarks.json
+.vscode/bookmarks-backups/
 .icons/preview/
 bookmark-demo.c

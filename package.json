@@ -2,7 +2,7 @@
   "name": "two-way-bookmarks",
   "displayName": "Bookmark Bridge — Two-Way Bookmarks",
   "description": "Two-way bookmarks: jump from a bookmark in the tree to the code, and from the code straight back to the bookmark in the tree view.",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "publisher": "newsword0620",
   "author": {
     "name": "NewSword0620"
@@ -198,6 +198,30 @@
         "icon": "$(file-add)"
       },
       {
+        "command": "codeBookmarks.realignBookmarks",
+        "title": "Re-align Bookmarks with Current Code",
+        "category": "Bookmark Bridge",
+        "icon": "$(sync)"
+      },
+      {
+        "command": "codeBookmarks.moveBookmarkToCursor",
+        "title": "Move a Bookmark to This Line...",
+        "category": "Bookmark Bridge",
+        "icon": "$(target)"
+      },
+      {
+        "command": "codeBookmarks.refreshPreviews",
+        "title": "Refresh Stored Snippets of All Bookmarks",
+        "category": "Bookmark Bridge",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "codeBookmarks.moveBookmarkHere",
+        "title": "Move Bookmark to Cursor Line",
+        "category": "Bookmark Bridge",
+        "icon": "$(target)"
+      },
+      {
         "command": "codeBookmarks._openBookmark",
         "title": "Open Bookmark",
         "category": "Bookmark Bridge"
@@ -249,6 +273,10 @@
           "when": "false"
         },
         {
+          "command": "codeBookmarks.moveBookmarkHere",
+          "when": "false"
+        },
+        {
           "command": "codeBookmarks.flatList",
           "when": "codeBookmarks.viewGrouped"
         },
@@ -288,6 +316,10 @@
         {
           "command": "codeBookmarks.toggleLabeled",
           "group": "1_add@3"
+        },
+        {
+          "command": "codeBookmarks.moveBookmarkToCursor",
+          "group": "1_add@4"
         },
         {
           "command": "codeBookmarks.revealInTree",
@@ -410,6 +442,11 @@
         {
           "command": "codeBookmarks.removeBookmark",
           "group": "1_modification@3",
+          "when": "view == codeBookmarks.view && viewItem =~ /^bookmark/"
+        },
+        {
+          "command": "codeBookmarks.moveBookmarkHere",
+          "group": "1_modification@4",
           "when": "view == codeBookmarks.view && viewItem =~ /^bookmark/"
         },
         {
