@@ -2,6 +2,43 @@
 
 All notable changes to **Bookmark Bridge** are documented in this file.
 
+## [1.4.0] - 2026-11-23
+
+### Changed
+
+- Bookmarks are anchored by their **stored snippet instead of their line number**:
+  after every edit the document is re-checked (debounced) and a bookmark is moved to
+  the line that actually contains its code. Bulk rewrites — an AI assistant
+  replacing whole blocks, a formatter, a paste — no longer scatter the list.
+- Line numbers are verified when the extension starts, on every save and after the
+  JSON file is loaded, so files changed while VS Code was closed are fixed too.
+- The stored snippet now keeps up to 160 characters (was 80), which makes matching
+  noticeably safer on long lines. Existing 80-character snippets keep working; run
+  *Refresh Stored Snippets of All Bookmarks* to rewrite them.
+
+### Added
+
+- Bookmarks whose code cannot be found anywhere are flagged **stale** (orange
+  warning icon in the view, explained in the tooltip) instead of being moved to a
+  random line. The flag clears itself once the code is back, or when the bookmark
+  is re-pointed manually. It is stored as `"stale": true` in the JSON.
+- `Show Bookmark Diagnostics`: prints the running version, when the last
+  verification ran, and per bookmark the stored snippet, the real line text, the
+  match score and the stale flag.
+
+### Fixed
+
+- Snippets are stored truncated (they end with `…`); matching now compares the
+  beginning of the line instead of requiring the text verbatim, tolerates edits
+  later on the same line, and never puts two bookmarks on one line.
+- *Move Bookmark to Cursor Line* on the line a stale bookmark already sits on now
+  **re-anchors** it (snippet refreshed, stale cleared) instead of refusing with
+  "same line"; occupied lines and vanished bookmarks report their own messages.
+- The verification pass no longer runs before the JSON file has been loaded, which
+  made the warning icon flash for a second and then disappear.
+- A bookmark pointing past the end of a shrunk file no longer interrupts the
+  re-anchoring pass.
+
 ## [1.3.0] - 2026-11-19
 
 ### Added

@@ -2,7 +2,7 @@
   "name": "two-way-bookmarks",
   "displayName": "Bookmark Bridge — Two-Way Bookmarks",
   "description": "Two-way bookmarks: jump from a bookmark in the tree to the code, and from the code straight back to the bookmark in the tree view.",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "publisher": "newsword0620",
   "author": {
     "name": "NewSword0620"
@@ -214,6 +214,11 @@
         "title": "Refresh Stored Snippets of All Bookmarks",
         "category": "Bookmark Bridge",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "codeBookmarks.diagnostics",
+        "title": "Show Bookmark Diagnostics",
+        "category": "Bookmark Bridge"
       },
       {
         "command": "codeBookmarks.moveBookmarkHere",

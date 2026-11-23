@@ -117,6 +117,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('codeBookmarks.toggleLabelDisplay', () => selectLabelDisplay(decorations)),
     vscode.commands.registerCommand('codeBookmarks.openPersistenceFile', () => openPersistenceFile()),
     vscode.commands.registerCommand('codeBookmarks.mergeFromFile', () => mergeFromPickedFile()),
+    vscode.commands.registerCommand('codeBookmarks.diagnostics', () => showDiagnostics(context)),
     vscode.commands.registerCommand('codeBookmarks.moveBookmarkToCursor', () => moveBookmarkToCursor()),
     vscode.commands.registerCommand('codeBookmarks.moveBookmarkHere', (node?: BookmarkNode) =>
       moveBookmarkHere(node)
@@ -513,10 +514,73 @@ async function moveBookmarkToCursor(): Promise<void> {
   }
 
   const preview = makePreview(editor.document.lineAt(targetLine).text);
-  if (manager.moveBookmark(uri, picked.line, targetLine, preview)) {
-    status(`Bookmark moved to line ${targetLine + 1}`);
+  reportMoveResult(manager.moveBookmark(uri, picked.line, targetLine, preview), targetLine);
+}
+
+/** Reports the outcome of a move / re-anchor of a single bookmark. */
+function reportMoveResult(
+  result: 'moved' | 'refreshed' | 'occupied' | 'missing',
+  line: number
+): void {
+  switch (result) {
+    case 'moved':
+      status(`Bookmark moved to line ${line + 1}`);
+      break;
+    case 'refreshed':
+      status(`Bookmark re-anchored to line ${line + 1} (snippet updated)`);
+      break;
+    case 'occupied':
+      vscode.window.showWarningMessage(
+        `Bookmark Bridge: line ${line + 1} already has a bookmark. Remove that one first, or move this bookmark to another line.`
+      );
+      break;
+    default:
+      vscode.window.showWarningMessage('Bookmark Bridge: that bookmark no longer exists.');
+      break;
+  }
+}
+
+/**
+ * Prints what the extension currently thinks about the bookmarks of the active
+ * file: stored snippet, real line text, match score and stale flag.
+ */
+async function showDiagnostics(context: vscode.ExtensionContext): Promise<void> {
+  const channel = vscode.window.createOutputChannel('Bookmark Bridge');
+  channel.show(true);
+
+  const version = String(context.extension.packageJSON.version ?? '?');
+  channel.appendLine(`Bookmark Bridge ${version}`);
+  channel.appendLine(`persistence: ${manager.getPersistenceUri()?.fsPath ?? '(disabled)'}`);
+  const resolve = manager.getLastResolve();
+  channel.appendLine(
+    resolve
+      ? `last verification: ${new Date(resolve.at).toLocaleTimeString()} (moved ${resolve.moved}, stale ${resolve.stale})`
+      : 'last verification: never ran'
+  );
+  channel.appendLine('');
+
+  const editor = vscode.window.activeTextEditor;
+  if (!editor) {
+    channel.appendLine('Open a bookmarked file first.');
+    return;
+  }
+
+  const key = editor.document.uri.toString();
+  channel.appendLine(
+    `${vscode.workspace.asRelativePath(editor.document.uri, false)} — ${editor.document.lineCount} lines, dirty: ${editor.document.isDirty}`
+  );
+
+  const rows = manager.describeBookmarks(
+    key,
+    editor.document.lineCount,
+    (index) => editor.document.lineAt(index).text
+  );
+  if (rows.length === 0) {
+    channel.appendLine('  (no bookmarks in this file)');
   } else {
-    vscode.window.showWarningMessage('Bookmark Bridge: the bookmark could not be moved.');
+    for (const row of rows) {
+      channel.appendLine(`  ${row}`);
+    }
   }
 }
 
@@ -535,13 +599,7 @@ function moveBookmarkHere(node?: BookmarkNode): void {
 
   const line = editor.selection.active.line;
   const preview = makePreview(editor.document.lineAt(line).text);
-  if (manager.moveBookmark(node.uri.toString(), node.line, line, preview)) {
-    status(`Bookmark moved to line ${line + 1}`);
-  } else {
-    vscode.window.showInformationMessage(
-      `Bookmark Bridge: line ${line + 1} is the same line or already has a bookmark.`
-    );
-  }
+  reportMoveResult(manager.moveBookmark(node.uri.toString(), node.line, line, preview), line);
 }
 
 async function editLabel(node: BookmarkNode): Promise<void> {

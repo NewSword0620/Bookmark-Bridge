@@ -16,6 +16,8 @@ export interface BookmarkNode {
   label?: string;
   preview?: string;
   starred?: boolean;
+  /** True when the stored snippet no longer exists in the file. */
+  stale?: boolean;
   /** True for the copy shown inside the "Starred" group. */
   inStarredGroup?: boolean;
   /** True for the copy shown in the flat (ungrouped) list. */
@@ -164,6 +166,7 @@ export class BookmarksTreeProvider implements vscode.TreeDataProvider<TreeNode>,
           label: bookmark.label,
           preview: bookmark.preview,
           starred: bookmark.starred,
+          stale: bookmark.stale,
         };
         fileNode.bookmarks.push(node);
         this.nodeIndex.set(nodeKey(key, bookmark.line), node);
@@ -481,11 +484,14 @@ export class BookmarksTreeProvider implements vscode.TreeDataProvider<TreeNode>,
     item.contextValue = ['bookmark', ...flags].join(':');
     item.iconPath = node.starred
       ? new vscode.ThemeIcon('star-full', new vscode.ThemeColor('charts.yellow'))
-      : new vscode.ThemeIcon('bookmark');
+      : node.stale
+        ? new vscode.ThemeIcon('warning', new vscode.ThemeColor('charts.orange'))
+        : new vscode.ThemeIcon('bookmark');
     item.tooltip = new vscode.MarkdownString(
       [
         node.label ? `**${node.label}**` : undefined,
         node.starred ? '★ starred' : undefined,
+        node.stale ? '⚠ the code of this bookmark was not found — move it manually' : undefined,
         node.preview ? `\`${node.preview}\`` : undefined,
         `${relativePath(node.uri)}:${node.line + 1}`,
       ]

@@ -11,6 +11,8 @@ export interface Bookmark {
   label?: string;
   /** Snippet of the bookmarked line, used by the tree view when the file is closed. */
   preview?: string;
+  /** True when the snippet could not be found in the file any more. */
+  stale?: boolean;
   /** Starred ("favourite") bookmarks are marked with a yellow star. */
   starred?: boolean;
 }
@@ -32,10 +34,16 @@ interface PersistedBookmark {
   label?: string;
   preview?: string;
   starred?: boolean;
+  stale?: boolean;
 }
 
 const STORAGE_KEY = 'codeBookmarks.data';
-const MAX_PREVIEW_LENGTH = 80;
+/**
+ * How much of the bookmarked line is stored. The snippet is the anchor used to
+ * re-find the code after edits, so longer is more precise; the ellipsis marks a
+ * truncated value and is ignored when matching.
+ */
+const MAX_PREVIEW_LENGTH = 160;
 const DEFAULT_PERSIST_FILE = '${workspaceFolder}/.vscode/bookmarks.json';
 
 export function makePreview(text: string): string | undefined {
@@ -53,45 +61,80 @@ function normalizeText(value: string): string {
   return value.replace(/\s+/g, ' ').trim().toLowerCase();
 }
 
+/** Previews longer than this are stored truncated, ending with an ellipsis. */
+const TRAILING_ELLIPSIS = /(?:…|\.\.\.)$/;
+
 /**
- * Finds the line whose text matches a stored preview, preferring the line closest
- * to `prefer`. Used to keep bookmarks attached to their code after big rewrites,
- * where line numbers alone are meaningless.
+ * How well a line matches a stored preview: 1 = identical, ~0.95 = the preview is
+ * contained in the line (the usual truncated case), lower = the line starts the
+ * same way but was edited further on, 0 = unrelated.
  */
+function lineMatchScore(text: string, target: string): number {
+  if (!text || !target) {
+    return 0;
+  }
+  if (text === target) {
+    return 1;
+  }
+  if (text.includes(target)) {
+    // `text.includes` alone would match a 3-char preview everywhere, so require a
+    // minimum amount of information before trusting it.
+    return target.length >= 6 ? 0.96 : 0;
+  }
+
+  // Same beginning, but the line changed later on (truncated preview, renamed
+  // suffix, extra arguments, ...). Compare the common prefix.
+  let matched = 0;
+  const max = Math.min(text.length, target.length);
+  while (matched < max && text[matched] === target[matched]) {
+    matched++;
+  }
+  if (matched < 12) {
+    return 0;
+  }
+  const ratio = matched / max;
+  return ratio >= 0.6 ? 0.5 + ratio * 0.3 : 0;
+}
+
+/**
+ * Finds the line that best matches a stored preview. Previews are truncated (they
+ * end with an ellipsis) and code may have been edited since, so this compares
+ * prefixes instead of requiring an exact line.
+ */
+function previewNeedle(preview: string): string {
+  return normalizeText(preview).replace(TRAILING_ELLIPSIS, '').trim();
+}
+
 function findPreviewLine(
   lineCount: number,
   lineAt: (index: number) => string,
   preview: string,
   prefer: number
 ): number | undefined {
-  const target = normalizeText(preview);
-  if (!target || lineCount > 20000) {
+  const target = previewNeedle(preview);
+  if (target.length < 3 || lineCount > 20000) {
     return undefined;
   }
 
-  let exact: number | undefined;
-  let exactDistance = Number.POSITIVE_INFINITY;
-  let partial: number | undefined;
-  let partialDistance = Number.POSITIVE_INFINITY;
+  let best: number | undefined;
+  let bestScore = 0;
+  let bestDistance = Number.POSITIVE_INFINITY;
 
   for (let index = 0; index < lineCount; index++) {
     const text = normalizeText(lineAt(index));
-    if (!text) {
+    const score = lineMatchScore(text, target);
+    if (score === 0) {
       continue;
     }
     const distance = Math.abs(index - prefer);
-    if (text === target) {
-      if (distance < exactDistance) {
-        exactDistance = distance;
-        exact = index;
-      }
-    } else if (text.includes(target) && distance < partialDistance) {
-      partialDistance = distance;
-      partial = index;
+    if (score > bestScore || (score === bestScore && distance < bestDistance)) {
+      bestScore = score;
+      bestDistance = distance;
+      best = index;
     }
   }
 
-  return exact ?? partial;
+  return best;
 }
 
 function normalize(bookmark: Bookmark): Bookmark {
@@ -102,6 +145,7 @@ function normalize(bookmark: Bookmark): Bookmark {
     label: label ? label : undefined,
     preview: bookmark.preview,
     starred: bookmark.starred ? true : undefined,
+    stale: bookmark.stale ? true : undefined,
   };
 }
 
@@ -121,6 +165,9 @@ function fromPersisted(raw: PersistedBookmark): Bookmark | undefined {
   }
   if (raw.starred === true) {
     bookmark.starred = true;
+  }
+  if (raw.stale === true) {
+    bookmark.stale = true;
   }
   return bookmark;
 }
@@ -210,6 +257,16 @@ export class BookmarkManager implements vscode.Disposable {
   private readonly disposables: vscode.Disposable[] = [];
   private saveTimer: ReturnType<typeof setTimeout> | undefined;
   private reloadTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Debounced per-document re-anchoring, see `resolveDocument`. */
+  private readonly resolveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Timestamp of the last verification pass, shown by the diagnostics command. */
+  private lastResolveAt: number | undefined;
+  private lastResolveSummary: { at: number; moved: number; stale: number } | undefined;
+
+  /** Last verification pass, for the diagnostics output. */
+  getLastResolve(): { at: number; moved: number; stale: number } | undefined {
+    return this.lastResolveSummary;
+  }
 
   /** Entries of the JSON file that belong to other workspaces; kept verbatim. */
   private foreignEntries: PersistedEntry[] = [];
@@ -230,6 +287,7 @@ export class BookmarkManager implements vscode.Disposable {
     this.loadWorkspaceState();
     this.disposables.push(
       vscode.workspace.onDidChangeTextDocument((e) => this.trackEdits(e)),
+      vscode.workspace.onDidSaveTextDocument((document) => this.resolveDocument(document)),
       vscode.workspace.onDidRenameFiles((e) => this.trackRenames(e)),
       vscode.workspace.onDidChangeWorkspaceFolders(() => void this.configureFilePersistence(true)),
       vscode.workspace.onDidChangeConfiguration((e) => {
@@ -242,6 +300,14 @@ export class BookmarkManager implements vscode.Disposable {
       })
     );
     void this.configureFilePersistence(true);
+
+    // Files may have been edited while the extension was not running (branch
+    // switch, another tool). Verify them once the workspace has settled.
+    const startupTimer = setTimeout(() => {
+      this.resolveTimers.delete('#startup');
+      void this.resolveAll();
+    }, 1500);
+    this.resolveTimers.set('#startup', startupTimer);
   }
 
   // ---------------------------------------------------------------- queries
@@ -302,26 +368,45 @@ export class BookmarkManager implements vscode.Disposable {
    * Moves a bookmark to another line of the same file and refreshes the snippet
    * that is stored with it, so the bookmark is anchored to its code again.
    *
-   * Returns `false` when there is nothing to move or the target line is taken.
+   * Requesting the line the bookmark already sits on re-anchors it in place
+   * (`'refreshed'`) — that is how a stale bookmark is "re-pointed" after the code
+   * on its line changed.
    */
-  moveBookmark(uri: string, fromLine: number, toLine: number, preview?: string): boolean {
-    if (fromLine === toLine) {
-      return false;
-    }
+  moveBookmark(
+    uri: string,
+    fromLine: number,
+    toLine: number,
+    preview?: string
+  ): 'moved' | 'refreshed' | 'occupied' | 'missing' {
     const bookmarks = this.get(uri);
     const source = bookmarks.find((b) => b.line === fromLine);
-    if (!source || bookmarks.some((b) => b.line === toLine)) {
-      return false;
+    if (!source) {
+      return 'missing';
+    }
+
+    if (fromLine === toLine) {
+      source.column = 0;
+      source.stale = undefined;
+      if (preview !== undefined) {
+        source.preview = preview.trim() ? preview : undefined;
+      }
+      this.changed();
+      return 'refreshed';
+    }
+
+    if (bookmarks.some((b) => b.line === toLine)) {
+      return 'occupied';
     }
 
     source.line = toLine;
     source.column = 0;
+    source.stale = undefined;
     if (preview !== undefined) {
       source.preview = preview.trim() ? preview : undefined;
     }
     this.store.set(uri, bookmarks.sort(byLine));
     this.changed();
-    return true;
+    return 'moved';
   }
 
   /** Toggles the star of a bookmark and returns the new state. */
@@ -422,30 +507,53 @@ export class BookmarkManager implements vscode.Disposable {
         continue;
       }
       const lines = text.split(/\r?\n/);
-      const used = new Set<number>();
-      const next: Bookmark[] = [];
 
+      // First pass: which bookmarks already sit on their code? They claim their
+      // line, so a stale bookmark cannot steal a line that is already correct.
+      const keep = new Set<Bookmark>();
+      const used = new Set<number>();
       for (const bookmark of bookmarks) {
-        checked++;
-        const target = normalizeText(bookmark.preview ?? '');
-        const currentText = normalizeText(lines[bookmark.line] ?? '');
-        const alreadyRight =
-          target.length > 0 && (currentText === target || currentText.includes(target));
-        if (!target || alreadyRight) {
-          next.push(bookmark);
+        const target = previewNeedle(bookmark.preview ?? '');
+        if (!target) {
+          // Nothing to compare against: leave old bookmarks alone instead of
+          // marking them stale.
+          keep.add(bookmark);
           used.add(bookmark.line);
           continue;
         }
+        const score = lineMatchScore(normalizeText(lines[bookmark.line] ?? ''), target);
+        if (score >= 0.9) {
+          keep.add(bookmark);
+          used.add(bookmark.line);
+          bookmark.stale = undefined;
+        }
+      }
 
-        const found = findPreviewLine(lines.length, (index) => lines[index], target, bookmark.line);
+      // Second pass: move the rest onto the line that matches their snippet.
+      const next: Bookmark[] = [];
+      for (const bookmark of bookmarks) {
+        checked++;
+        if (keep.has(bookmark)) {
+          next.push(bookmark);
+          continue;
+        }
+
+        const found = findPreviewLine(
+          lines.length,
+          (index) => lines[index],
+          bookmark.preview ?? '',
+          bookmark.line
+        );
         if (found !== undefined && !used.has(found)) {
-          next.push({ ...bookmark, line: found, column: 0 });
+          next.push({ ...bookmark, line: found, column: 0, stale: undefined });
           used.add(found);
           moved++;
         } else {
-          next.push(bookmark);
+          next.push(found === undefined ? { ...bookmark, stale: true } : bookmark);
           used.add(bookmark.line);
-          unmatched++;
+          if (found === undefined) {
+            unmatched++;
+          }
         }
       }
 
@@ -490,6 +598,7 @@ export class BookmarkManager implements vscode.Disposable {
             bookmark.preview = preview;
             updated++;
           }
+          bookmark.stale = undefined;
         } else if (bookmark.preview) {
           bookmark.preview = undefined;
           cleared++;
@@ -501,6 +610,34 @@ export class BookmarkManager implements vscode.Disposable {
       this.changed();
     }
     return { updated, cleared, checked };
+  }
+
+  /**
+   * Human readable state of every bookmark of a file: what the extension stored,
+   * what the document actually contains, the match score and the stale flag.
+   * Used by the diagnostics command when anchoring misbehaves.
+   */
+  describeBookmarks(key: string, lineCount: number, lineAt: (index: number) => string): string[] {
+    const rows: string[] = [];
+    for (const bookmark of this.get(key)) {
+      const target = previewNeedle(bookmark.preview ?? '');
+      const actual = bookmark.line < lineCount ? lineAt(bookmark.line).trim() : '<line out of range>';
+      const score = target ? lineMatchScore(normalizeText(actual), target) : -1;
+      const found = target
+        ? findPreviewLine(lineCount, lineAt, bookmark.preview ?? '', bookmark.line)
+        : undefined;
+      rows.push(
+        [
+          `line ${bookmark.line + 1}`,
+          `preview "${bookmark.preview ?? ''}"`,
+          `actual "${actual}"`,
+          `score ${score.toFixed(2)}`,
+          `match ${found === undefined ? 'none' : String(found + 1)}`,
+          `stale ${bookmark.stale ? 'yes' : 'no'}`,
+        ].join(' | ')
+      );
+    }
+    return rows;
   }
 
   private changed(): void {
@@ -634,6 +771,10 @@ export class BookmarkManager implements vscode.Disposable {
     }
     this.lastWrittenText = text;
     this.onDidChangeEmitter.fire();
+
+    // The file just replaced whatever was in memory, so the freshly loaded line
+    // numbers have to be verified against the code before the user trusts them.
+    setTimeout(() => void this.resolveAll(), 300);
   }
 
   /**
@@ -922,6 +1063,138 @@ export class BookmarkManager implements vscode.Disposable {
     }
   }
 
+  // --------------------------------------------------- content-based anchoring
+
+  private scheduleResolve(document: vscode.TextDocument): void {
+    const key = document.uri.toString();
+    if (!this.store.has(key)) {
+      return;
+    }
+    const existing = this.resolveTimers.get(key);
+    if (existing) {
+      clearTimeout(existing);
+    }
+    this.resolveTimers.set(
+      key,
+      setTimeout(() => {
+        this.resolveTimers.delete(key);
+        this.resolveDocument(document);
+      }, 500)
+    );
+  }
+
+  /**
+   * Re-anchors the bookmarks of one document by their stored snippet. Runs
+   * debounced after edits — this is what makes bulk rewrites (an AI assistant, a
+   * formatter, a whole-file paste) safe: the line number is only a hint, the
+   * snippet decides where a bookmark belongs. Bookmarks whose text is gone are
+   * flagged `stale` instead of being moved somewhere random.
+   */
+  private resolveDocument(document: vscode.TextDocument): void {
+    const key = document.uri.toString();
+    const lineAt = (index: number): string => document.lineAt(index).text;
+    this.resolveAgainst(key, document.lineCount, lineAt);
+  }
+
+  /**
+   * Checks every bookmarked file — from the open document when there is one,
+   * otherwise from disk — and fixes line numbers that drifted while the extension
+   * was not watching (edits made outside the editor, branch switches, ...).
+   */
+  async resolveAll(): Promise<void> {
+    for (const key of [...this.store.keys()]) {
+      const open = vscode.workspace.textDocuments.find((d) => d.uri.toString() === key);
+      if (open) {
+        this.resolveDocument(open);
+        continue;
+      }
+      try {
+        const uri = vscode.Uri.parse(key);
+        const text = Buffer.from(await vscode.workspace.fs.readFile(uri)).toString('utf8');
+        const lines = text.split(/\r?\n/);
+        this.resolveAgainst(key, lines.length, (index) => lines[index] ?? '');
+      } catch {
+        // Unreadable file: leave its bookmarks untouched.
+      }
+    }
+  }
+
+  private resolveAgainst(
+    key: string,
+    lineCount: number,
+    lineAt: (index: number) => string
+  ): void {
+    const bookmarks = this.store.get(key);
+    if (!bookmarks || bookmarks.length === 0) {
+      return;
+    }
+    this.lastResolveAt = Date.now();
+
+    const keep = new Set<Bookmark>();
+    const used = new Set<number>();
+
+    for (const bookmark of bookmarks) {
+      const target = previewNeedle(bookmark.preview ?? '');
+      if (!target) {
+        keep.add(bookmark);
+        used.add(bookmark.line);
+        continue;
+      }
+      if (bookmark.line >= lineCount) {
+        continue;
+      }
+      if (lineMatchScore(normalizeText(lineAt(bookmark.line)), target) >= 0.9) {
+        keep.add(bookmark);
+        used.add(bookmark.line);
+      }
+    }
+
+    let dirty = false;
+    let moved = false;
+
+    for (const bookmark of bookmarks) {
+      if (keep.has(bookmark)) {
+        if (bookmark.stale) {
+          bookmark.stale = undefined;
+          dirty = true;
+        }
+        continue;
+      }
+
+      const found = findPreviewLine(lineCount, lineAt, bookmark.preview ?? '', bookmark.line);
+      if (found !== undefined && !used.has(found)) {
+        used.add(found);
+        if (bookmark.line !== found) {
+          bookmark.line = found;
+          bookmark.column = 0;
+          moved = true;
+        }
+        if (bookmark.stale) {
+          bookmark.stale = undefined;
+          dirty = true;
+        }
+      } else {
+        used.add(bookmark.line);
+        if (!bookmark.stale) {
+          bookmark.stale = true;
+          dirty = true;
+        }
+      }
+    }
+
+    if (moved) {
+      this.store.set(key, bookmarks.sort(byLine));
+    }
+    this.lastResolveSummary = {
+      at: this.lastResolveAt ?? Date.now(),
+      moved: moved ? 1 : 0,
+      stale: bookmarks.filter((b) => b.stale).length,
+    };
+    if (moved || dirty) {
+      this.changed();
+    }
+  }
+
   // -------------------------------------------------------- edit tracking
 
   /**
@@ -988,6 +1261,9 @@ export class BookmarkManager implements vscode.Disposable {
       this.store.set(key, current.sort(byLine));
     }
     this.changed();
+    // Line arithmetic alone cannot survive a bulk rewrite, so verify the result
+    // against the text a moment later.
+    this.scheduleResolve(event.document);
   }
 
   private trackRenames(event: vscode.FileRenameEvent): void {
@@ -1010,6 +1286,10 @@ export class BookmarkManager implements vscode.Disposable {
 
   dispose(): void {
     this.disposeWatcher();
+    for (const timer of this.resolveTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.resolveTimers.clear();
     if (this.saveTimer) {
       clearTimeout(this.saveTimer);
       this.saveTimer = undefined;
