@@ -2,6 +2,23 @@
 
 All notable changes to **Bookmark Bridge** are documented in this file.
 
+## [1.4.1] - 2026-11-26
+
+### Changed
+
+- The stored snippet now keeps up to 160 characters (was 80), which makes matching
+  noticeably safer on long lines. Existing 80-character snippets keep working; run
+  *Refresh Stored Snippets of All Bookmarks* to rewrite them.
+
+### Fixed
+
+- Opening a **parent** folder no longer creates an empty bookmarks file up there:
+  when the configured file does not exist, sub folders are searched level by level
+  (up to two levels, at most 200 folders) and an existing
+  `<project>/.vscode/bookmarks.json` is adopted instead. The shallowest level with
+  a hit wins; if that level has several candidates the extension says so instead of
+  guessing.
+
 ## [1.4.0] - 2026-11-23
 
 ### Changed
@@ -12,9 +29,6 @@ All notable changes to **Bookmark Bridge** are documented in this file.
   replacing whole blocks, a formatter, a paste — no longer scatter the list.
 - Line numbers are verified when the extension starts, on every save and after the
   JSON file is loaded, so files changed while VS Code was closed are fixed too.
-- The stored snippet now keeps up to 160 characters (was 80), which makes matching
-  noticeably safer on long lines. Existing 80-character snippets keep working; run
-  *Refresh Stored Snippets of All Bookmarks* to rewrite them.
 
 ### Added
 

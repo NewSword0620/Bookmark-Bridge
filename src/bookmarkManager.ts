@@ -663,7 +663,32 @@ export class BookmarkManager implements vscode.Disposable {
     const config = vscode.workspace.getConfiguration('codeBookmarks');
     const enabled = config.get<boolean>('persistToFile', true);
     const configured = config.get<string>('persistenceFile', DEFAULT_PERSIST_FILE);
-    this.persistUri = enabled ? resolvePersistUri(configured) : undefined;
+    let target = enabled ? resolvePersistUri(configured) : undefined;
+
+    // Opening a parent folder (e.g. the Desktop instead of the project) used to
+    // create an empty bookmarks file up there and hide the real one below it.
+    // Look one level down first and adopt what is already there.
+    if (target && configured === DEFAULT_PERSIST_FILE && !(await this.fileExists(target))) {
+      const found = await this.findNestedBookmarksFiles(target);
+      if (found.length === 1) {
+        target = found[0];
+        vscode.window.showInformationMessage(
+          `Bookmark Bridge: using the existing bookmarks file at ${vscode.workspace.asRelativePath(
+            target,
+            false
+          )} instead of creating a new one.`
+        );
+      } else if (found.length > 1) {
+        vscode.window.showInformationMessage(
+          `Bookmark Bridge: found ${found.length} bookmarks files in sub folders (${found
+            .map((uri) => vscode.workspace.asRelativePath(uri, false))
+            .slice(0, 3)
+            .join(', ')}…). Open the project folder itself so the right one is used.`
+        );
+      }
+    }
+
+    this.persistUri = target;
 
     if (!this.persistUri) {
       this.foreignEntries = [];
@@ -694,6 +719,88 @@ export class BookmarkManager implements vscode.Disposable {
     } else {
       await this.writeFile(true);
     }
+  }
+
+  private async fileExists(uri: vscode.Uri): Promise<boolean> {
+    try {
+      await vscode.workspace.fs.stat(uri);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Bookmark files of the projects below the given workspace file.
+   *
+   * Searches level by level (`<workspace>/<a>/.vscode/bookmarks.json`, then
+   * `<workspace>/<a>/<b>/.vscode/bookmarks.json`) and stops at the first level
+   * that has any hit, so a project opened through its grandparent folder still
+   * finds its file. The number of scanned folders is capped to keep startup fast.
+   */
+  private async findNestedBookmarksFiles(
+    target: vscode.Uri,
+    maxDepth = 2,
+    maxFolders = 200
+  ): Promise<vscode.Uri[]> {
+    const folder = (vscode.workspace.workspaceFolders ?? []).find((candidate) =>
+      target.fsPath.startsWith(candidate.uri.fsPath)
+    );
+    if (!folder) {
+      return [];
+    }
+
+    let frontier: vscode.Uri[] = [folder.uri];
+    let scanned = 0;
+
+    for (let depth = 0; depth < maxDepth; depth++) {
+      const found: vscode.Uri[] = [];
+      const next: vscode.Uri[] = [];
+
+      for (const directory of frontier) {
+        if (scanned >= maxFolders) {
+          break;
+        }
+        scanned++;
+
+        let entries: [string, vscode.FileType][];
+        try {
+          entries = await vscode.workspace.fs.readDirectory(directory);
+        } catch {
+          continue;
+        }
+
+        for (const [name, type] of entries) {
+          if (type !== vscode.FileType.Directory) {
+            continue;
+          }
+          if (name.startsWith('.') || name === 'node_modules' || name === 'out' || name === 'dist') {
+            continue;
+          }
+          const child = vscode.Uri.joinPath(directory, name);
+          const candidate = vscode.Uri.joinPath(child, '.vscode', 'bookmarks.json');
+          try {
+            const stat = await vscode.workspace.fs.stat(candidate);
+            if (stat.size > 2) {
+              found.push(candidate);
+            }
+          } catch {
+            // No bookmarks file in that sub folder.
+          }
+          next.push(child);
+        }
+      }
+
+      if (found.length > 0) {
+        return found;
+      }
+      frontier = next.slice(0, maxFolders);
+      if (frontier.length === 0) {
+        break;
+      }
+    }
+
+    return [];
   }
 
   private disposeWatcher(): void {
