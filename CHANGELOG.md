@@ -2,6 +2,39 @@
 
 All notable changes to **Bookmark Bridge** are documented in this file.
 
+## [1.5.0] - 2026-11-27
+
+### Changed
+
+- The bookmarks file has **one fixed location**: `<workspace root>/.vscode/bookmarks.json`.
+  It is never created automatically — the **Generate** button writes it and the
+  **Import** button reads it; nothing looks for a file anywhere else.
+- Every stored path is relative to the workspace root (the folder that contains
+  `.vscode`), both when writing and when reading.
+- Once the file exists, it is rewritten **only when the bookmark list actually
+  changes** (a bookmark edited, added, removed, or its line moved by an edit) — an
+  unrelated keystroke no longer touches it. If the file is deleted it stays deleted
+  until the button is used again.
+- Importing is read-only for the file but **replaces the whole list**: the JSON
+  becomes the source of truth, nothing is merged.
+- The file is no longer watched: editing `bookmarks.json` by hand changes nothing
+  until Import is pressed.
+- At startup the file is compared with the list of the window. If they differ, a
+  prompt offers **Export (overwrite the file)** or **Import (replace the list)**.
+  Ignoring it changes nothing: the window keeps working as usual and the next
+  bookmark change rewrites the file. A window with no bookmarks simply adopts the
+  file, and an unreadable file never overrides the list.
+- Generating with an empty list is refused, so no empty JSON is created.
+
+### Removed
+
+- `codeBookmarks.persistToFile` and `codeBookmarks.persistenceFile` settings: the
+  location and the write behaviour are fixed now.
+- `Merge Bookmarks from JSON File…` (file picker), the *Open bookmarks JSON* button
+  and the upward/downward file search added in 1.4.1.
+- The automatic history backups (`bookmarks-backups/`). They are gone: the JSON
+  file is only written, never copied.
+
 ## [1.4.1] - 2026-11-26
 
 ### Changed

@@ -1,6 +1,11 @@
-import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
+
+/** How the file on disk relates to the bookmarks this window holds. */
+export type StartupFileState =
+  | { status: 'no-file' | 'invalid' | 'same' }
+  | { status: 'adopted'; count: number }
+  | { status: 'differs'; fileCount: number; memoryCount: number };
 
 export interface Bookmark {
   /** Zero-based line number. */
@@ -44,7 +49,8 @@ const STORAGE_KEY = 'codeBookmarks.data';
  * truncated value and is ignored when matching.
  */
 const MAX_PREVIEW_LENGTH = 160;
-const DEFAULT_PERSIST_FILE = '${workspaceFolder}/.vscode/bookmarks.json';
+/** The one and only location of the bookmarks file, relative to the workspace root. */
+const BOOKMARKS_FILE = '.vscode/bookmarks.json';
 
 export function makePreview(text: string): string | undefined {
   const trimmed = text.trim();
@@ -55,6 +61,28 @@ export function makePreview(text: string): string | undefined {
 }
 
 const byLine = (a: Bookmark, b: Bookmark): number => a.line - b.line;
+
+/** True when two bookmark lists are identical (used to skip needless writes). */
+function sameBookmarks(a: Bookmark[], b: Bookmark[]): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let index = 0; index < a.length; index++) {
+    const left = a[index];
+    const right = b[index];
+    if (
+      left.line !== right.line ||
+      left.column !== right.column ||
+      left.label !== right.label ||
+      left.preview !== right.preview ||
+      Boolean(left.starred) !== Boolean(right.starred) ||
+      Boolean(left.stale) !== Boolean(right.stale)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 /** Collapses whitespace and case so stored previews can be compared to code. */
 function normalizeText(value: string): string {
@@ -186,23 +214,21 @@ function toPersisted(bookmark: Bookmark): PersistedBookmark {
   return result;
 }
 
-/** Resolves `~` and `${workspaceFolder}` and turns the value into a file URI. */
-function resolvePersistUri(raw: string | undefined): vscode.Uri | undefined {
-  let value = (raw ?? '').trim();
-  if (!value) {
+/**
+ * The single fixed location of the bookmarks file:
+ * `<workspace root>/.vscode/bookmarks.json`. There is no other place to look.
+ */
+function bookmarksFileUri(): vscode.Uri | undefined {
+  const folder = vscode.workspace.workspaceFolders?.[0];
+  if (!folder) {
     return undefined;
   }
-  if (value === '~' || value.startsWith('~/') || value.startsWith('~\\')) {
-    value = path.join(os.homedir(), value.slice(1));
-  }
-  if (value.includes('${workspaceFolder}')) {
-    const folder = vscode.workspace.workspaceFolders?.[0];
-    if (!folder) {
-      return undefined;
-    }
-    value = value.split('${workspaceFolder}').join(folder.uri.fsPath);
-  }
-  return vscode.Uri.file(path.resolve(value));
+  return vscode.Uri.joinPath(folder.uri, ...BOOKMARKS_FILE.split('/'));
+}
+
+/** Base of every stored path: the folder that contains `.vscode`. */
+function baseDirOf(file: vscode.Uri): string {
+  return path.dirname(path.dirname(file.fsPath));
 }
 
 /**
@@ -256,7 +282,6 @@ export class BookmarkManager implements vscode.Disposable {
   private readonly onDidChangeEmitter = new vscode.EventEmitter<void>();
   private readonly disposables: vscode.Disposable[] = [];
   private saveTimer: ReturnType<typeof setTimeout> | undefined;
-  private reloadTimer: ReturnType<typeof setTimeout> | undefined;
   /** Debounced per-document re-anchoring, see `resolveDocument`. */
   private readonly resolveTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Timestamp of the last verification pass, shown by the diagnostics command. */
@@ -277,9 +302,11 @@ export class BookmarkManager implements vscode.Disposable {
    */
   private readonly knownPaths = new Set<string>();
   private persistUri: vscode.Uri | undefined;
-  private watcher: vscode.FileSystemWatcher | undefined;
   private lastWrittenText: string | undefined;
-  private lastBackupAt = 0;
+  private startupCheck: Promise<StartupFileState>;
+  /** Set while importing, so a read-only import never rewrites the file. */
+  private suppressFileWrite = false;
+  /** True once the user has been told that auto saving was paused. */
 
   readonly onDidChange = this.onDidChangeEmitter.event;
 
@@ -289,17 +316,11 @@ export class BookmarkManager implements vscode.Disposable {
       vscode.workspace.onDidChangeTextDocument((e) => this.trackEdits(e)),
       vscode.workspace.onDidSaveTextDocument((document) => this.resolveDocument(document)),
       vscode.workspace.onDidRenameFiles((e) => this.trackRenames(e)),
-      vscode.workspace.onDidChangeWorkspaceFolders(() => void this.configureFilePersistence(true)),
-      vscode.workspace.onDidChangeConfiguration((e) => {
-        if (
-          e.affectsConfiguration('codeBookmarks.persistToFile') ||
-          e.affectsConfiguration('codeBookmarks.persistenceFile')
-        ) {
-          void this.configureFilePersistence(true);
-        }
+      vscode.workspace.onDidChangeWorkspaceFolders(() => {
+        this.startupCheck = this.reconcileOnStartup();
       })
     );
-    void this.configureFilePersistence(true);
+    this.startupCheck = this.reconcileOnStartup();
 
     // Files may have been edited while the extension was not running (branch
     // switch, another tool). Verify them once the workspace has settled.
@@ -339,9 +360,83 @@ export class BookmarkManager implements vscode.Disposable {
     return this.getAll().length === 0;
   }
 
-  /** Absolute path of the JSON file, or `undefined` when file persistence is off. */
-  getPersistenceUri(): vscode.Uri | undefined {
-    return this.persistUri;
+  /** Fixed path of the bookmarks file, `undefined` without an open folder. */
+  getBookmarksFile(): vscode.Uri | undefined {
+    return bookmarksFileUri();
+  }
+
+  /**
+   * Writes every bookmark to the fixed path. This is the **only** code path that
+   * may create the file; nothing generates it automatically.
+   */
+  async generateBookmarksFile(): Promise<'ok' | 'empty' | 'no-folder' | 'error'> {
+    const file = bookmarksFileUri();
+    if (!file) {
+      return 'no-folder';
+    }
+    if (this.isEmpty()) {
+      return 'empty';
+    }
+    this.persistUri = file;
+    return (await this.writeFile('manual')) ? 'ok' : 'error';
+  }
+
+  /**
+   * Reads the fixed path and merges it into the list. Never creates, writes or
+   * overwrites the file.
+   */
+  async importBookmarksFile(): Promise<
+    | { status: 'ok'; count: number; skipped: number }
+    | { status: 'missing' | 'no-folder' | 'invalid' | 'empty' }
+  > {
+    const file = bookmarksFileUri();
+    if (!file) {
+      return { status: 'no-folder' };
+    }
+
+    let text: string;
+    try {
+      text = Buffer.from(await vscode.workspace.fs.readFile(file)).toString('utf8');
+    } catch {
+      return { status: 'missing' };
+    }
+
+    const entries = parseEntries(text);
+    if (!entries) {
+      return { status: 'invalid' };
+    }
+
+    const { imported } = await this.resolveEntries(entries);
+    const fromFile: FileBookmarks[] = [...imported].map(([key, bookmarks]) => ({
+      uri: vscode.Uri.parse(key),
+      bookmarks,
+    }));
+    const total = fromFile.reduce((sum, entry) => sum + entry.bookmarks.length, 0);
+    if (total === 0) {
+      return { status: 'empty' };
+    }
+
+    // Import replaces the whole list: the file is the source of truth.
+    this.suppressFileWrite = true;
+    try {
+      this.store.clear();
+      let count = 0;
+      for (const entry of fromFile) {
+        if (entry.bookmarks.length === 0) {
+          continue;
+        }
+        this.store.set(entry.uri.toString(), entry.bookmarks.map(normalize).sort(byLine));
+        count += entry.bookmarks.length;
+      }
+
+      // The file on disk is now exactly what we hold, so later edits may write
+      // again without clobbering a hand-made change.
+      this.lastWrittenText = text;
+      this.changed();
+      return { status: 'ok', count, skipped: entries.length - fromFile.length };
+    } finally {
+      this.suppressFileWrite = false;
+    }
   }
 
   // -------------------------------------------------------------- mutations
@@ -485,7 +580,7 @@ export class BookmarkManager implements vscode.Disposable {
       }
     }
     await this.context.workspaceState.update(STORAGE_KEY, data);
-    await this.writeFile();
+    await this.writeFile('auto');
   }
 
   /**
@@ -657,68 +752,88 @@ export class BookmarkManager implements vscode.Disposable {
 
   // --------------------------------------------------------- JSON file sync
 
-  private async configureFilePersistence(reload: boolean): Promise<void> {
-    this.disposeWatcher();
+  /**
+   * Reads the fixed file once at startup and compares it with what this window
+   * holds. Nothing is applied automatically unless the window has no bookmarks at
+   * all — otherwise the caller decides (Export / Import / ignore). Never creates
+   * the file; only `generateBookmarksFile` does that.
+   */
+  async reconcileOnStartup(): Promise<StartupFileState> {
+    const file = bookmarksFileUri();
+    this.persistUri = file;
+    this.lastWrittenText = undefined;
 
-    const config = vscode.workspace.getConfiguration('codeBookmarks');
-    const enabled = config.get<boolean>('persistToFile', true);
-    const configured = config.get<string>('persistenceFile', DEFAULT_PERSIST_FILE);
-    let target = enabled ? resolvePersistUri(configured) : undefined;
+    if (!file) {
+      return { status: 'no-file' };
+    }
 
-    // Opening a parent folder (e.g. the Desktop instead of the project) used to
-    // create an empty bookmarks file up there and hide the real one below it.
-    // Look one level down first and adopt what is already there.
-    if (target && configured === DEFAULT_PERSIST_FILE && !(await this.fileExists(target))) {
-      const found = await this.findNestedBookmarksFiles(target);
-      if (found.length === 1) {
-        target = found[0];
-        vscode.window.showInformationMessage(
-          `Bookmark Bridge: using the existing bookmarks file at ${vscode.workspace.asRelativePath(
-            target,
-            false
-          )} instead of creating a new one.`
-        );
-      } else if (found.length > 1) {
-        vscode.window.showInformationMessage(
-          `Bookmark Bridge: found ${found.length} bookmarks files in sub folders (${found
-            .map((uri) => vscode.workspace.asRelativePath(uri, false))
-            .slice(0, 3)
-            .join(', ')}…). Open the project folder itself so the right one is used.`
-        );
+    const onDisk = await this.readFileText();
+    if (onDisk === undefined) {
+      return { status: 'no-file' };
+    }
+
+    const entries = parseEntries(onDisk);
+    if (!entries) {
+      return { status: 'invalid' };
+    }
+
+    const { imported, foreign, owned } = await this.resolveEntries(entries);
+    this.foreignEntries = foreign;
+    for (const ownedPath of owned) {
+      this.knownPaths.add(ownedPath);
+    }
+
+    const fileCount = [...imported.values()].reduce((total, list) => total + list.length, 0);
+    if (fileCount === 0) {
+      return { status: 'invalid' };
+    }
+
+    if (this.store.size === 0) {
+      // Nothing to lose: adopt the file without asking.
+      for (const [key, bookmarks] of imported) {
+        this.store.set(key, bookmarks);
       }
+      this.lastWrittenText = onDisk;
+      this.onDidChangeEmitter.fire();
+      setTimeout(() => void this.resolveAll(), 300);
+      return { status: 'adopted', count: fileCount };
     }
 
-    this.persistUri = target;
-
-    if (!this.persistUri) {
-      this.foreignEntries = [];
-      this.lastWrittenText = undefined;
-      return;
+    if (this.sameAsFile(entries)) {
+      this.lastWrittenText = onDisk;
+      return { status: 'same' };
     }
 
-    const directory = vscode.Uri.joinPath(this.persistUri, '..');
-    try {
-      await vscode.workspace.fs.createDirectory(directory);
-    } catch {
-      // The write below reports a meaningful error if the folder is unusable.
-    }
+    const memoryCount = [...this.store.values()].reduce((total, list) => total + list.length, 0);
+    return { status: 'differs', fileCount, memoryCount };
+  }
 
-    try {
-      const watcher = vscode.workspace.createFileSystemWatcher(
-        new vscode.RelativePattern(directory, path.basename(this.persistUri.fsPath))
-      );
-      watcher.onDidChange(() => this.scheduleFileReload());
-      watcher.onDidCreate(() => this.scheduleFileReload());
-      this.watcher = watcher;
-    } catch {
-      // Watching is a convenience only.
-    }
+  /** Result of the startup comparison, awaited by the UI layer. */
+  checkStartupFile(): Promise<StartupFileState> {
+    return this.startupCheck;
+  }
 
-    if (reload) {
-      await this.loadFromFile();
-    } else {
-      await this.writeFile(true);
-    }
+  /** Compares the parsed file with the list in memory, ignoring formatting. */
+  private sameAsFile(entries: PersistedEntry[]): boolean {
+    const canonical = (list: PersistedEntry[]): string =>
+      list
+        .map((entry) => ({
+          path: entry.path,
+          bookmarks: entry.bookmarks
+            .filter((bookmark) => typeof bookmark.line === 'number')
+            .map(
+              (bookmark) =>
+                `${bookmark.line}:${bookmark.column ?? 0}:${bookmark.label ?? ''}:${
+                  bookmark.preview ?? ''
+                }:${bookmark.starred ? 1 : 0}`
+            )
+            .sort(),
+        }))
+        .sort((a, b) => a.path.localeCompare(b.path))
+        .map((entry) => `${entry.path}->${entry.bookmarks.join(',')}`)
+        .join('|');
+
+    return canonical(entries) === canonical(this.buildPersistedEntries());
   }
 
   private async fileExists(uri: vscode.Uri): Promise<boolean> {
@@ -728,101 +843,6 @@ export class BookmarkManager implements vscode.Disposable {
     } catch {
       return false;
     }
-  }
-
-  /**
-   * Bookmark files of the projects below the given workspace file.
-   *
-   * Searches level by level (`<workspace>/<a>/.vscode/bookmarks.json`, then
-   * `<workspace>/<a>/<b>/.vscode/bookmarks.json`) and stops at the first level
-   * that has any hit, so a project opened through its grandparent folder still
-   * finds its file. The number of scanned folders is capped to keep startup fast.
-   */
-  private async findNestedBookmarksFiles(
-    target: vscode.Uri,
-    maxDepth = 2,
-    maxFolders = 200
-  ): Promise<vscode.Uri[]> {
-    const folder = (vscode.workspace.workspaceFolders ?? []).find((candidate) =>
-      target.fsPath.startsWith(candidate.uri.fsPath)
-    );
-    if (!folder) {
-      return [];
-    }
-
-    let frontier: vscode.Uri[] = [folder.uri];
-    let scanned = 0;
-
-    for (let depth = 0; depth < maxDepth; depth++) {
-      const found: vscode.Uri[] = [];
-      const next: vscode.Uri[] = [];
-
-      for (const directory of frontier) {
-        if (scanned >= maxFolders) {
-          break;
-        }
-        scanned++;
-
-        let entries: [string, vscode.FileType][];
-        try {
-          entries = await vscode.workspace.fs.readDirectory(directory);
-        } catch {
-          continue;
-        }
-
-        for (const [name, type] of entries) {
-          if (type !== vscode.FileType.Directory) {
-            continue;
-          }
-          if (name.startsWith('.') || name === 'node_modules' || name === 'out' || name === 'dist') {
-            continue;
-          }
-          const child = vscode.Uri.joinPath(directory, name);
-          const candidate = vscode.Uri.joinPath(child, '.vscode', 'bookmarks.json');
-          try {
-            const stat = await vscode.workspace.fs.stat(candidate);
-            if (stat.size > 2) {
-              found.push(candidate);
-            }
-          } catch {
-            // No bookmarks file in that sub folder.
-          }
-          next.push(child);
-        }
-      }
-
-      if (found.length > 0) {
-        return found;
-      }
-      frontier = next.slice(0, maxFolders);
-      if (frontier.length === 0) {
-        break;
-      }
-    }
-
-    return [];
-  }
-
-  private disposeWatcher(): void {
-    this.watcher?.dispose();
-    this.watcher = undefined;
-    if (this.reloadTimer) {
-      clearTimeout(this.reloadTimer);
-      this.reloadTimer = undefined;
-    }
-  }
-
-  private scheduleFileReload(): void {
-    if (!this.persistUri) {
-      return;
-    }
-    if (this.reloadTimer) {
-      clearTimeout(this.reloadTimer);
-    }
-    this.reloadTimer = setTimeout(() => {
-      this.reloadTimer = undefined;
-      void this.loadFromFile();
-    }, 300);
   }
 
   private async readFileText(): Promise<string | undefined> {
@@ -837,59 +857,11 @@ export class BookmarkManager implements vscode.Disposable {
     }
   }
 
-  /** Loads the JSON file, taking it as the source of truth for this workspace. */
-  private async loadFromFile(): Promise<void> {
-    if (!this.persistUri) {
-      return;
-    }
-
-    const text = await this.readFileText();
-    if (text === undefined) {
-      // No file yet (first run): seed it with what we already have.
-      await this.writeFile(true);
-      return;
-    }
-    if (text === this.lastWrittenText) {
-      return;
-    }
-
-    const entries = parseEntries(text);
-    if (!entries) {
-      await this.writeFile(true);
-      return;
-    }
-
-    const { imported, foreign, owned } = await this.resolveEntries(entries);
-    this.foreignEntries = foreign;
-    for (const ownedPath of owned) {
-      this.knownPaths.add(ownedPath);
-    }
-
-    if (imported.size === 0 && this.store.size > 0) {
-      // Nothing usable in the file but we do have bookmarks in memory: keep them
-      // and write them out instead of wiping the user's bookmarks.
-      await this.writeFile(true);
-      return;
-    }
-
-    this.store.clear();
-    for (const [key, bookmarks] of imported) {
-      this.store.set(key, bookmarks);
-    }
-    this.lastWrittenText = text;
-    this.onDidChangeEmitter.fire();
-
-    // The file just replaced whatever was in memory, so the freshly loaded line
-    // numbers have to be verified against the code before the user trusts them.
-    setTimeout(() => void this.resolveAll(), 300);
-  }
-
   /**
-   * Maps a persisted path to a URI: absolute paths and `file://` URIs are used
-   * as is, relative paths only when they exist inside a workspace folder (so a
-   * shared file with bookmarks of other projects is not imported here).
+   * Maps a stored path to a URI. Relative paths are resolved against the fixed
+   * base (the folder that contains `.vscode`) — never probed, never searched.
    */
-  private async resolveEntryPath(entryPath: string): Promise<vscode.Uri | undefined> {
+  private resolveEntryPath(entryPath: string): vscode.Uri | undefined {
     const value = entryPath.trim();
     if (!value) {
       return undefined;
@@ -900,17 +872,12 @@ export class BookmarkManager implements vscode.Disposable {
     if (path.isAbsolute(value)) {
       return vscode.Uri.file(value);
     }
-    const segments = value.split(/[\\/]+/).filter(Boolean);
-    for (const folder of vscode.workspace.workspaceFolders ?? []) {
-      const candidate = vscode.Uri.joinPath(folder.uri, ...segments);
-      try {
-        await vscode.workspace.fs.stat(candidate);
-        return candidate;
-      } catch {
-        // Not in this workspace folder.
-      }
+    const file = bookmarksFileUri();
+    if (!file) {
+      return undefined;
     }
-    return undefined;
+    const segments = value.split(/[\\/]+/).filter(Boolean);
+    return vscode.Uri.file(path.resolve(baseDirOf(file), ...segments));
   }
 
   /**
@@ -925,7 +892,7 @@ export class BookmarkManager implements vscode.Disposable {
     const owned: string[] = [];
 
     for (const entry of entries) {
-      const uri = await this.resolveEntryPath(entry.path);
+      const uri = this.resolveEntryPath(entry.path);
       if (!uri) {
         foreign.push(entry);
         continue;
@@ -964,32 +931,7 @@ export class BookmarkManager implements vscode.Disposable {
     return { imported, foreign, owned };
   }
 
-  /** Reads the JSON file and returns only the bookmarks of this workspace. */
-  async readBookmarksFromFile(): Promise<FileBookmarks[] | undefined> {
-    if (!this.persistUri) {
-      return undefined;
-    }
-    return this.readBookmarksFromUri(this.persistUri);
-  }
 
-  /** Reads bookmarks of this workspace from any JSON file on disk. */
-  async readBookmarksFromUri(uri: vscode.Uri): Promise<FileBookmarks[] | undefined> {
-    let text: string;
-    try {
-      text = Buffer.from(await vscode.workspace.fs.readFile(uri)).toString('utf8');
-    } catch {
-      return undefined;
-    }
-    const entries = parseEntries(text);
-    if (!entries) {
-      return undefined;
-    }
-    const { imported } = await this.resolveEntries(entries);
-    return [...imported.entries()].map(([key, bookmarks]) => ({
-      uri: vscode.Uri.parse(key),
-      bookmarks,
-    }));
-  }
 
   /**
    * Merges bookmarks read from the file into the current ones. Lines that are
@@ -1031,142 +973,75 @@ export class BookmarkManager implements vscode.Disposable {
     return { added, updated };
   }
 
-  /** Path string used in the JSON file for one of our bookmarked files. */
+  /**
+   * Path string used in the JSON file. Relative to the fixed base (the folder that
+   * contains `.vscode`); files outside it fall back to their absolute path.
+   */
   private entryPathFor(uri: vscode.Uri): string {
     if (uri.scheme !== 'file') {
       return uri.toString();
     }
-    for (const folder of vscode.workspace.workspaceFolders ?? []) {
-      if (folder.uri.scheme !== 'file') {
-        continue;
-      }
-      const relative = path.relative(folder.uri.fsPath, uri.fsPath);
+    const file = bookmarksFileUri();
+    if (file) {
+      const relative = path.relative(baseDirOf(file), uri.fsPath);
       if (relative && !relative.startsWith('..') && !path.isAbsolute(relative)) {
         return relative.split(path.sep).join('/');
       }
     }
-    return uri.fsPath;
+    return uri.fsPath.split(path.sep).join('/');
   }
 
   private buildPersistedEntries(): PersistedEntry[] {
-    const byPath = new Map<string, PersistedEntry>();
-    for (const entry of this.foreignEntries) {
-      byPath.set(entry.path, entry);
-    }
+    const entries: PersistedEntry[] = [];
     for (const [key, bookmarks] of this.store) {
       if (bookmarks.length === 0) {
         continue;
       }
       const uri = vscode.Uri.parse(key);
-      byPath.set(this.entryPathFor(uri), {
-        path: this.entryPathFor(uri),
-        bookmarks: bookmarks.map(toPersisted),
-      });
+      const entryPath = this.entryPathFor(uri);
+      entries.push({ path: entryPath, bookmarks: bookmarks.map(toPersisted) });
     }
-    return [...byPath.values()].sort((a, b) => a.path.localeCompare(b.path));
+    return entries.sort((a, b) => a.path.localeCompare(b.path));
   }
 
-  /** Picks up entries written by other windows before overwriting the file. */
-  private async syncForeignFromDisk(): Promise<void> {
-    const text = await this.readFileText();
-    if (text === undefined) {
-      return;
+  /** Exact bytes that belong to the current bookmark list. */
+  private buildPayload(): string {
+    return `${JSON.stringify({ files: this.buildPersistedEntries() }, null, '\t')}\n`;
+  }
+
+  private async writeFile(mode: 'auto' | 'manual'): Promise<boolean> {
+    if (this.suppressFileWrite) {
+      return true;
     }
-    const entries = parseEntries(text);
-    if (!entries) {
-      return;
+
+    const file = bookmarksFileUri();
+    if (!file) {
+      return false;
     }
-    // Everything we write in this run is "ours" from now on, even if its last
-    // bookmark disappears later.
-    for (const key of this.store.keys()) {
-      this.knownPaths.add(this.entryPathFor(vscode.Uri.parse(key)));
-    }
-    const foreign: PersistedEntry[] = [];
-    for (const entry of entries) {
-      if (!this.knownPaths.has(entry.path)) {
-        foreign.push(entry);
+    this.persistUri = file;
+
+    if (mode === 'auto') {
+      if (!(await this.fileExists(file))) {
+        return false;
       }
     }
-    this.foreignEntries = foreign;
-  }
-
-  private async writeFile(force = false): Promise<void> {
-    if (!this.persistUri) {
-      return;
-    }
-
-    await this.syncForeignFromDisk();
 
     const payload = `${JSON.stringify({ files: this.buildPersistedEntries() }, null, '\t')}\n`;
-    if (!force && payload === this.lastWrittenText) {
-      return;
+    if (mode === 'auto' && payload === this.lastWrittenText) {
+      return true;
     }
     this.lastWrittenText = payload;
-    await this.backupBeforeWrite();
 
     try {
-      await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(this.persistUri, '..'));
-      await vscode.workspace.fs.writeFile(this.persistUri, Buffer.from(payload, 'utf8'));
+      await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(file, '..'));
+      await vscode.workspace.fs.writeFile(file, Buffer.from(payload, 'utf8'));
+      return true;
     } catch (error) {
       this.lastWrittenText = undefined;
       vscode.window.showWarningMessage(
-        `Bookmark Bridge: could not write ${this.persistUri.fsPath} (${String(error)})`
+        `Bookmark Bridge: could not write ${file.fsPath} (${String(error)})`
       );
-    }
-  }
-
-  /**
-   * Keeps timestamped copies of the JSON file (at most one every five minutes,
-   * newest 20 kept) so an accidental mass-deletion can be rolled back by hand.
-   */
-  private async backupBeforeWrite(): Promise<void> {
-    if (!this.persistUri) {
-      return;
-    }
-    const now = Date.now();
-    if (now - this.lastBackupAt < 5 * 60 * 1000) {
-      return;
-    }
-    try {
-      await vscode.workspace.fs.stat(this.persistUri);
-    } catch {
-      return;
-    }
-    this.lastBackupAt = now;
-
-    const dir = vscode.Uri.joinPath(this.persistUri, '..', 'bookmarks-backups');
-    const stamp = new Date(now)
-      .toISOString()
-      .replace('T', '_')
-      .replace(/[:.]/g, '-')
-      .replace('Z', '');
-    try {
-      await vscode.workspace.fs.createDirectory(dir);
-      await vscode.workspace.fs.copy(this.persistUri, vscode.Uri.joinPath(dir, `bookmarks_${stamp}.json`), {
-        overwrite: true,
-      });
-      await this.pruneBackups(dir);
-    } catch {
-      // Backups are best effort and must never block saving.
-    }
-  }
-
-  private async pruneBackups(dir: vscode.Uri): Promise<void> {
-    try {
-      const entries = await vscode.workspace.fs.readDirectory(dir);
-      const files = entries
-        .filter(([name, type]) => type === vscode.FileType.File && name.endsWith('.json'))
-        .map(([name]) => name)
-        .sort();
-      for (let index = 0; index < files.length - 20; index++) {
-        try {
-          await vscode.workspace.fs.delete(vscode.Uri.joinPath(dir, files[index]));
-        } catch {
-          // Ignore single failures.
-        }
-      }
-    } catch {
-      // Ignore listing failures.
+      return false;
     }
   }
 
@@ -1210,7 +1085,7 @@ export class BookmarkManager implements vscode.Disposable {
    */
   async resolveAll(): Promise<void> {
     for (const key of [...this.store.keys()]) {
-      const open = vscode.workspace.textDocuments.find((d) => d.uri.toString() === key);
+      const open = (vscode.workspace.textDocuments ?? []).find((d) => d.uri.toString() === key);
       if (open) {
         this.resolveDocument(open);
         continue;
@@ -1362,12 +1237,17 @@ export class BookmarkManager implements vscode.Disposable {
       }
     }
 
-    if (current.length === 0) {
-      this.store.delete(key);
-    } else {
-      this.store.set(key, current.sort(byLine));
+    const sorted = current.sort(byLine);
+    if (!sameBookmarks(bookmarks, sorted)) {
+      if (sorted.length === 0) {
+        this.store.delete(key);
+      } else {
+        this.store.set(key, sorted);
+      }
+      // Only a real change of the bookmark list reaches the file.
+      this.changed();
     }
-    this.changed();
+
     // Line arithmetic alone cannot survive a bulk rewrite, so verify the result
     // against the text a moment later.
     this.scheduleResolve(event.document);
@@ -1392,7 +1272,6 @@ export class BookmarkManager implements vscode.Disposable {
   }
 
   dispose(): void {
-    this.disposeWatcher();
     for (const timer of this.resolveTimers.values()) {
       clearTimeout(timer);
     }

@@ -41,6 +41,9 @@ export function activate(context: vscode.ExtensionContext): void {
     storedViewMode === 'grouped'
   );
 
+  // If the JSON file and this window disagree, the user picks which one wins.
+  void reportStartupFileState();
+
   // Track which groups the user collapsed, so the silent "follow the cursor"
   // reveal can highlight a collapsed file instead of forcing it open.
   context.subscriptions.push(
@@ -115,8 +118,10 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('codeBookmarks.collapseAll', () => setTreeExpanded(false)),
     vscode.commands.registerCommand('codeBookmarks.revealInTree', () => revealCurrentLineInTree(false)),
     vscode.commands.registerCommand('codeBookmarks.toggleLabelDisplay', () => selectLabelDisplay(decorations)),
-    vscode.commands.registerCommand('codeBookmarks.openPersistenceFile', () => openPersistenceFile()),
-    vscode.commands.registerCommand('codeBookmarks.mergeFromFile', () => mergeFromPickedFile()),
+    vscode.commands.registerCommand('codeBookmarks.generateBookmarksFile', () =>
+      generateBookmarksFile()
+    ),
+    vscode.commands.registerCommand('codeBookmarks.importBookmarksFile', () => importBookmarksFile()),
     vscode.commands.registerCommand('codeBookmarks.diagnostics', () => showDiagnostics(context)),
     vscode.commands.registerCommand('codeBookmarks.moveBookmarkToCursor', () => moveBookmarkToCursor()),
     vscode.commands.registerCommand('codeBookmarks.moveBookmarkHere', (node?: BookmarkNode) =>
@@ -382,99 +387,100 @@ async function selectLabelDisplay(decorations: BookmarkDecorations): Promise<voi
   status(LABEL_DISPLAY_DESCRIPTION[picked.mode]);
 }
 
-/** Opens the JSON file that bookmarks are mirrored to. */
-async function openPersistenceFile(): Promise<void> {
-  const file = manager.getPersistenceUri();
-  if (!file) {
-    vscode.window.showInformationMessage(
-      'File persistence is disabled. Enable "codeBookmarks.persistToFile" to store bookmarks in a JSON file.'
-    );
+/**
+ * Startup: when the bookmarks file and the list in this window differ, ask which
+ * one to keep. Ignoring the prompt changes nothing — saving carries on normally.
+ */
+async function reportStartupFileState(): Promise<void> {
+  const state = await manager.checkStartupFile();
+  if (state.status !== 'differs') {
     return;
   }
-  try {
-    const document = await vscode.workspace.openTextDocument(file);
-    await vscode.window.showTextDocument(document, { preview: false });
-  } catch {
-    vscode.window.showWarningMessage(`Bookmark Bridge: ${file.fsPath} does not exist yet.`);
+
+  const choice = await vscode.window.showInformationMessage(
+    `Bookmark Bridge: ${relativeBookmarksPath()} has ${state.fileCount} bookmark(s), this window has ${state.memoryCount}. Which one should be kept?`,
+    'Export (overwrite the file)',
+    'Import (replace the list)'
+  );
+  if (choice === 'Export (overwrite the file)') {
+    await generateBookmarksFile();
+  } else if (choice === 'Import (replace the list)') {
+    await importBookmarksFile();
   }
 }
 
-/**
- * Lets the user pick any JSON file, shows what would be merged and, after an
- * explicit confirmation, merges it into the current bookmarks.
- */
-async function mergeFromPickedFile(): Promise<void> {
-  const picked = await vscode.window.showOpenDialog({
-    title: 'Select a bookmarks JSON file to merge',
-    openLabel: 'Merge Bookmarks',
-    canSelectMany: false,
-    canSelectFiles: true,
-    canSelectFolders: false,
-    defaultUri: manager.getPersistenceUri(),
-    filters: {
-      'Bookmarks JSON': ['json'],
-      'All files': ['*'],
-    },
-  });
-  const file = picked?.[0];
+/** `.vscode/bookmarks.json`, or the absolute path when it cannot be relative. */
+function relativeBookmarksPath(): string {
+  const file = manager.getBookmarksFile();
+  const folder = vscode.workspace.workspaceFolders?.[0];
   if (!file) {
-    return;
+    return '.vscode/bookmarks.json';
   }
-
-  const fromFile = await manager.readBookmarksFromUri(file);
-  if (!fromFile) {
-    vscode.window.showWarningMessage(
-      `Bookmark Bridge: ${file.fsPath} could not be read or does not contain a valid bookmarks JSON.`
-    );
-    return;
+  if (!folder) {
+    return file.fsPath;
   }
+  const relative = path.relative(folder.uri.fsPath, file.fsPath);
+  return relative && !relative.startsWith('..') ? relative.split(path.sep).join('/') : file.fsPath;
+}
 
-  const fileCount = fromFile.reduce((total, entry) => total + entry.bookmarks.length, 0);
-  if (fileCount === 0) {
+/**
+ * The only way the bookmarks file is created: an explicit click, at least one
+ * bookmark, fixed location `<workspace root>/.vscode/bookmarks.json`.
+ */
+async function generateBookmarksFile(): Promise<void> {
+  const result = await manager.generateBookmarksFile();
+  switch (result) {
+    case 'ok': {
+      const count = manager.getAll().reduce((total, entry) => total + entry.bookmarks.length, 0);
+      vscode.window.showInformationMessage(
+        `Bookmark Bridge: ${count} bookmark(s) written to ${relativeBookmarksPath()}.`
+      );
+      break;
+    }
+    case 'empty':
+      vscode.window.showWarningMessage(
+        'Bookmark Bridge: add at least one bookmark before generating the file.'
+      );
+      break;
+    case 'no-folder':
+      vscode.window.showWarningMessage('Bookmark Bridge: open a folder first.');
+      break;
+    default:
+      vscode.window.showWarningMessage('Bookmark Bridge: the bookmarks file could not be written.');
+      break;
+  }
+}
+
+/** Reads the fixed file and merges it into the list. Never writes anything. */
+async function importBookmarksFile(): Promise<void> {
+  const result = await manager.importBookmarksFile();
+  if (result.status === 'ok') {
     vscode.window.showInformationMessage(
-      `No bookmarks of this workspace were found in ${path.basename(file.fsPath)}.`
+      `Bookmark Bridge: replaced the list with ${result.count} bookmark(s) from ${relativeBookmarksPath()}` +
+        (result.skipped > 0 ? ` (${result.skipped} entry/entries could not be resolved).` : '.')
     );
     return;
   }
-
-  const currentEntries = manager.getAll();
-  const currentCount = currentEntries.reduce((total, entry) => total + entry.bookmarks.length, 0);
-  const currentLines = new Set<string>();
-  for (const entry of currentEntries) {
-    for (const bookmark of entry.bookmarks) {
-      currentLines.add(`${entry.uri.toString()}#${bookmark.line}`);
-    }
+  switch (result.status) {
+    case 'missing':
+      vscode.window.showWarningMessage(
+        'Bookmark Bridge: no .vscode/bookmarks.json in this workspace.'
+      );
+      break;
+    case 'no-folder':
+      vscode.window.showWarningMessage('Bookmark Bridge: open a folder first.');
+      break;
+    case 'invalid':
+      vscode.window.showWarningMessage(
+        'Bookmark Bridge: .vscode/bookmarks.json is not valid bookmarks JSON.'
+      );
+      break;
+    default:
+      vscode.window.showInformationMessage(
+        'Bookmark Bridge: .vscode/bookmarks.json contains no bookmarks for this workspace.'
+      );
+      break;
   }
-  let conflicts = 0;
-  for (const entry of fromFile) {
-    for (const bookmark of entry.bookmarks) {
-      if (currentLines.has(`${entry.uri.toString()}#${bookmark.line}`)) {
-        conflicts++;
-      }
-    }
-  }
-
-  const details = [
-    `- ${fileCount} bookmark(s) in ${path.basename(file.fsPath)} (${fromFile.length} file(s))`,
-    `- ${currentCount} bookmark(s) currently in the list`,
-    conflicts > 0
-      ? `- ${conflicts} line(s) are bookmarked on both sides; the label from the file wins`
-      : undefined,
-  ]
-    .filter(Boolean)
-    .join('\n');
-
-  const choice = await vscode.window.showWarningMessage(
-    `Merge bookmarks from the JSON file into the current list?\n\n${details}`,
-    { modal: true },
-    'Merge'
-  );
-  if (choice !== 'Merge') {
-    return;
-  }
-
-  const result = manager.mergeBookmarks(fromFile);
-  status(`Merged ${result.added} bookmark(s), ${result.updated} label(s) updated`);
 }
 
 /**
@@ -550,7 +556,7 @@ async function showDiagnostics(context: vscode.ExtensionContext): Promise<void> 
 
   const version = String(context.extension.packageJSON.version ?? '?');
   channel.appendLine(`Bookmark Bridge ${version}`);
-  channel.appendLine(`persistence: ${manager.getPersistenceUri()?.fsPath ?? '(disabled)'}`);
+  channel.appendLine(`bookmarks file: ${manager.getBookmarksFile()?.fsPath ?? '(no folder open)'}`);
   const resolve = manager.getLastResolve();
   channel.appendLine(
     resolve

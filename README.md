@@ -64,12 +64,12 @@ Bookmark Bridge closes that loop:
 * Bookmarks whose code is gone are flagged **stale** with an orange warning icon
   instead of being dropped or moved to a random line.
 * **Re-align Bookmarks with Current Code** repairs a list that drifted anyway.
-* **Automatic backups** of the JSON file (every 5 minutes, newest 20 kept in
-  `bookmarks-backups/`).
-* **Live JSON persistence**: bookmarks are mirrored to a JSON file in real time,
-  watched for changes, so they survive reinstalls and can be hand-edited.
-* **Merge from any JSON file**: pick a bookmarks JSON file anywhere on disk,
-  review what will be added (conflicts included) and confirm before merging.
+* **One fixed JSON file**: `<workspace root>/.vscode/bookmarks.json`. It is never
+  created automatically — the Generate button writes it, the Import button reads
+  it. Once it exists, bookmark edits keep it in sync, and a change made **to the
+  file itself** is ignored until you press Import. When the window starts and the
+  file disagrees with the list, a prompt offers *Export (overwrite the file)* or
+  *Import (replace the list)*; ignoring it keeps everything as it was.
 
 ## Commands and shortcuts
 
@@ -100,10 +100,9 @@ single submenu.
 | expand / collapse | One toggle: collapses all groups, then expands them again |
 | trash | Remove all bookmarks |
 | eye | Pick the label display mode (hidden / hover / end of line / start of line) |
-| file + | **Merge bookmarks from a JSON file…** (file picker + confirmation) |
+| export | **Generate** `.vscode/bookmarks.json` (needs at least one bookmark; no dialog, fixed location) |
+| import | **Import** `.vscode/bookmarks.json` — **replaces** the whole list with it (never writes the file) |
 | list-tree / list-flat | Switch between grouped (file groups + Starred) and a flat list |
-
-`Open Bookmarks JSON File` is available from the command palette.
 
 Every bookmark row additionally shows inline *star*, *edit label*, *clear label*
 and *remove* buttons on hover.
@@ -116,9 +115,10 @@ and *remove* buttons on hover.
 | `codeBookmarks.revealDistance` | `20` | Fallback distance (in lines) for *Reveal Bookmark Under Cursor*. `0` disables the fallback. |
 | `codeBookmarks.showGutterIcon` | `true` | Show the bookmark icon in the gutter. |
 | `codeBookmarks.showLineHighlight` | `true` | Highlight bookmarked lines. |
-| `codeBookmarks.persistToFile` | `true` | Mirror bookmarks into a JSON file in real time. |
-| `codeBookmarks.persistenceFile` | `${workspaceFolder}/.vscode/bookmarks.json` | Path of that file. Supports `~` and `${workspaceFolder}`, or any absolute path for one central file. |
 | `codeBookmarks.preserveFocusWhenOpeningFromTree` | `false` | Keep the focus in the view while browsing bookmarks with the arrow keys. |
+
+The bookmarks file location is **not** configurable: it is always
+`<workspace root>/.vscode/bookmarks.json`, and only the Generate button creates it.
 
 The editor label mode is intentionally **not** a setting. Click the eye button in
 the view title, the status bar item (`🔖 Labels: …`) or press `Ctrl+Alt+Shift+L`
@@ -127,8 +127,8 @@ in the status bar. The choice is remembered across windows.
 
 ## JSON file format
 
-Bookmarks are stored per workspace and, when `persistToFile` is on, mirrored to
-`.vscode/bookmarks.json`:
+Bookmarks are kept in the workspace state and, once the Generate button has written
+it, mirrored to `<workspace root>/.vscode/bookmarks.json`:
 
 ```json
 {
@@ -145,8 +145,8 @@ Bookmarks are stored per workspace and, when `persistToFile` is on, mirrored to
 ```
 
 * `line` is zero-based; `column`, `label`, `preview` and `starred` are optional.
-* Files inside a workspace folder are written as relative paths, so the same file
-  can be shared between projects and operating systems.
+* Paths are written relative to the workspace root (the folder that contains
+  `.vscode`), so the file stays valid across operating systems.
 * Entries belonging to other workspaces are preserved untouched when a shared
   file is used.
 * Both this shape and a plain `{ "<path>": [ ... ] }` map are accepted when

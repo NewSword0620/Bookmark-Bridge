@@ -2,7 +2,7 @@
   "name": "two-way-bookmarks",
   "displayName": "Bookmark Bridge — Two-Way Bookmarks",
   "description": "Two-way bookmarks: jump from a bookmark in the tree to the code, and from the code straight back to the bookmark in the tree view.",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "publisher": "newsword0620",
   "author": {
     "name": "NewSword0620"
@@ -174,10 +174,16 @@
         "icon": "$(eye)"
       },
       {
-        "command": "codeBookmarks.openPersistenceFile",
-        "title": "Open Bookmarks JSON File",
+        "command": "codeBookmarks.generateBookmarksFile",
+        "title": "Generate .vscode/bookmarks.json",
         "category": "Bookmark Bridge",
-        "icon": "$(json)"
+        "icon": "$(export)"
+      },
+      {
+        "command": "codeBookmarks.importBookmarksFile",
+        "title": "Import .vscode/bookmarks.json",
+        "category": "Bookmark Bridge",
+        "icon": "$(inbox)"
       },
       {
         "command": "codeBookmarks.flatList",
@@ -190,12 +196,6 @@
         "title": "Group Bookmarks by File",
         "category": "Bookmark Bridge",
         "icon": "$(list-tree)"
-      },
-      {
-        "command": "codeBookmarks.mergeFromFile",
-        "title": "Merge Bookmarks from JSON File...",
-        "category": "Bookmark Bridge",
-        "icon": "$(file-add)"
       },
       {
         "command": "codeBookmarks.realignBookmarks",
@@ -300,6 +300,14 @@
         {
           "command": "codeBookmarks.editLabel",
           "when": "view == codeBookmarks.view"
+        },
+        {
+          "command": "codeBookmarks.generateBookmarksFile",
+          "when": "false"
+        },
+        {
+          "command": "codeBookmarks.importBookmarksFile",
+          "when": "false"
         }
       ],
       "editor/context": [
@@ -393,18 +401,23 @@
           "when": "view == codeBookmarks.view"
         },
         {
-          "command": "codeBookmarks.mergeFromFile",
+          "command": "codeBookmarks.generateBookmarksFile",
           "group": "navigation@6",
           "when": "view == codeBookmarks.view"
         },
         {
-          "command": "codeBookmarks.flatList",
+          "command": "codeBookmarks.importBookmarksFile",
           "group": "navigation@7",
+          "when": "view == codeBookmarks.view"
+        },
+        {
+          "command": "codeBookmarks.flatList",
+          "group": "navigation@9",
           "when": "view == codeBookmarks.view && codeBookmarks.viewGrouped"
         },
         {
           "command": "codeBookmarks.groupByFile",
-          "group": "navigation@7",
+          "group": "navigation@9",
           "when": "view == codeBookmarks.view && !codeBookmarks.viewGrouped"
         }
       ],
@@ -531,16 +544,6 @@
           "type": "boolean",
           "default": true,
           "description": "Highlight the background of bookmarked lines."
-        },
-        "codeBookmarks.persistToFile": {
-          "type": "boolean",
-          "default": true,
-          "markdownDescription": "Save bookmarks to a local JSON file in real time (in addition to the per-workspace state). The file is watched, so edits made by another window or by hand are picked up automatically."
-        },
-        "codeBookmarks.persistenceFile": {
-          "type": "string",
-          "default": "${workspaceFolder}/.vscode/bookmarks.json",
-          "markdownDescription": "Path of the bookmarks JSON file (created automatically). Supports `~` and `${workspaceFolder}`; a plain absolute path is used as is, e.g. `D:\\Software\\Ubuntu\\share\\bookmarks.json` for one central file. Files inside a workspace folder are stored as relative paths, so a shared file keeps working across projects. Without an open folder, file persistence stays inactive."
         },
         "codeBookmarks.preserveFocusWhenOpeningFromTree": {
           "type": "boolean",
