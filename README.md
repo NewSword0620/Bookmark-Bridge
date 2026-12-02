@@ -57,13 +57,13 @@ Bookmark Bridge closes that loop:
   **Starred** group at the top of the view.
 * One button switches the view between that grouping and a **flat list** of every
   bookmark (`path:line` next to each entry).
-* **Bookmarks survive edits** — including bulk rewrites: each bookmark is anchored
-  by its stored snippet, so after an edit (or an AI assistant replacing whole
-  blocks) it moves to the line that really contains its code. File renames and
-  inserted/removed lines are handled too.
-* Bookmarks whose code is gone are flagged **stale** with an orange warning icon
-  instead of being dropped or moved to a random line.
-* **Re-align Bookmarks with Current Code** repairs a list that drifted anyway.
+* **Bookmarks survive edits**: line numbers follow inserted/removed lines and file
+  renames. A bookmark whose line is edited keeps its position and is flagged
+  **stale** (orange ⚠) — it never jumps to another line that happens to contain
+  the same text.
+* **Re-align Bookmarks with Current Code** is the explicit way to move bookmarks
+  back onto their code (it matches the stored snippet); nothing is moved behind
+  your back.
 * **One fixed JSON file**: `<workspace root>/.vscode/bookmarks.json`. It is never
   created automatically — the Generate button writes it, the Import button reads
   it. Once it exists, bookmark edits keep it in sync, and a change made **to the

@@ -4,11 +4,35 @@ All notable changes to **Bookmark Bridge** are documented in this file.
 
 ## [1.5.1] - 2026-12-02
 
+### Changed
+
+- Bookmarks are **no longer re-anchored automatically**. When the code at a
+  bookmarked line changes, the bookmark stays where it is and is flagged stale;
+  text matching is only used by the explicit *Re-align Bookmarks with Current Code*
+  command. This removes the case where two identical lines made a bookmark jump to
+  the other one a second after it was flagged.
+
 ### Fixed
 
 - A starred bookmark whose code snippet is missing now shows the orange **stale**
   warning icon instead of the yellow star. The starred state stays in the tooltip
   and in the Starred group.
+- Editing a bookmarked line no longer moves the bookmark onto another line that
+  happens to contain identical text. An in-place edit keeps the bookmark where it
+  is and flags it stale; moving is left to *Re-align Bookmarks with Current Code*.
+- Undoing an inserted line (`Ctrl+Z`) takes the bookmark back with it. A deletion
+  that spans lines always moves the bookmark of its last line up, whatever column
+  the deletion ends at — it no longer stays pinned one line below.
+- Following the code is snappier: the verification pass runs 180 ms after an edit
+  instead of 500 ms.
+- Pressing Enter at the start of a bookmarked line always carries the bookmark down
+  with the code, including when the editor reports the edit as a same-line rewrite
+  instead of a plain insertion, and including pressing it **after the indentation**
+  (that is where the caret usually sits) — only whitespace before the caret counts
+  as "in front of the code". As a safety net the verification pass also follows
+  the code **one line down** when the bookmark's own line became blank and the very
+  next line holds exactly that snippet — it never looks further, so it cannot jump
+  to a distant duplicate.
 
 ## [1.5.0] - 2026-11-27
 

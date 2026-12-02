@@ -563,6 +563,14 @@ async function showDiagnostics(context: vscode.ExtensionContext): Promise<void> 
       ? `last verification: ${new Date(resolve.at).toLocaleTimeString()} (moved ${resolve.moved}, stale ${resolve.stale})`
       : 'last verification: never ran'
   );
+  channel.appendLine(`last text change: ${manager.getLastEdit() ?? '(none yet)'}`);
+  const recent = manager.getRecentEdits();
+  if (recent.length > 0) {
+    channel.appendLine('recent edits (newest first):');
+    for (const entry of recent) {
+      channel.appendLine(`  ${entry}`);
+    }
+  }
   channel.appendLine('');
 
   const editor = vscode.window.activeTextEditor;

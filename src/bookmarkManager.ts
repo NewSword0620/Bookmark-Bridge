@@ -18,6 +18,8 @@ export interface Bookmark {
   preview?: string;
   /** True when the snippet could not be found in the file any more. */
   stale?: boolean;
+  /** Transient: the bookmarked line itself was edited (never persisted). */
+  touched?: boolean;
   /** Starred ("favourite") bookmarks are marked with a yellow star. */
   starred?: boolean;
 }
@@ -76,7 +78,10 @@ function sameBookmarks(a: Bookmark[], b: Bookmark[]): boolean {
       left.label !== right.label ||
       left.preview !== right.preview ||
       Boolean(left.starred) !== Boolean(right.starred) ||
-      Boolean(left.stale) !== Boolean(right.stale)
+      Boolean(left.stale) !== Boolean(right.stale) ||
+      // Transient, but it must reach the store so the verification pass can see
+      // that this line was edited in place.
+      Boolean(left.touched) !== Boolean(right.touched)
     ) {
       return false;
     }
@@ -306,7 +311,21 @@ export class BookmarkManager implements vscode.Disposable {
   private startupCheck: Promise<StartupFileState>;
   /** Set while importing, so a read-only import never rewrites the file. */
   private suppressFileWrite = false;
-  /** True once the user has been told that auto saving was paused. */
+  /** Short description of the last text change, for the diagnostics output. */
+  private lastEdit: string | undefined;
+  /** The last few changes with the resulting bookmark lines. */
+  private readonly recentEdits: string[] = [];
+
+  /** Last text change seen by the line tracker, for the diagnostics output. */
+  getLastEdit(): string | undefined {
+    return this.lastEdit;
+  }
+
+  /** Recent changes and how they moved the bookmarks, newest first. */
+  getRecentEdits(): string[] {
+    return this.recentEdits.slice();
+  }
+
 
   readonly onDidChange = this.onDidChangeEmitter.event;
 
@@ -1061,7 +1080,7 @@ export class BookmarkManager implements vscode.Disposable {
       setTimeout(() => {
         this.resolveTimers.delete(key);
         this.resolveDocument(document);
-      }, 500)
+      }, 180)
     );
   }
 
@@ -1113,13 +1132,11 @@ export class BookmarkManager implements vscode.Disposable {
     this.lastResolveAt = Date.now();
 
     const keep = new Set<Bookmark>();
-    const used = new Set<number>();
 
     for (const bookmark of bookmarks) {
       const target = previewNeedle(bookmark.preview ?? '');
       if (!target) {
         keep.add(bookmark);
-        used.add(bookmark.line);
         continue;
       }
       if (bookmark.line >= lineCount) {
@@ -1127,12 +1144,17 @@ export class BookmarkManager implements vscode.Disposable {
       }
       if (lineMatchScore(normalizeText(lineAt(bookmark.line)), target) >= 0.9) {
         keep.add(bookmark);
-        used.add(bookmark.line);
+        bookmark.touched = undefined;
       }
     }
 
+    const used = new Set<number>();
+    for (const bookmark of keep) {
+      used.add(bookmark.line);
+    }
+
     let dirty = false;
-    let moved = false;
+    let moved = 0;
 
     for (const bookmark of bookmarks) {
       if (keep.has(bookmark)) {
@@ -1143,36 +1165,45 @@ export class BookmarkManager implements vscode.Disposable {
         continue;
       }
 
-      const found = findPreviewLine(lineCount, lineAt, bookmark.preview ?? '', bookmark.line);
-      if (found !== undefined && !used.has(found)) {
-        used.add(found);
-        if (bookmark.line !== found) {
-          bookmark.line = found;
-          bookmark.column = 0;
-          moved = true;
-        }
-        if (bookmark.stale) {
-          bookmark.stale = undefined;
-          dirty = true;
-        }
-      } else {
+      bookmark.touched = undefined;
+      const target = previewNeedle(bookmark.preview ?? '');
+
+      // The code slid one line down (Enter at the start of the line, a formatter
+      // adding a blank line, an unrecognised change event...). Only the immediate
+      // next line is examined, so this can never jump to a distant duplicate.
+      if (
+        target &&
+        bookmark.line < lineCount &&
+        normalizeText(lineAt(bookmark.line)) === '' &&
+        bookmark.line + 1 < lineCount &&
+        !used.has(bookmark.line + 1) &&
+        lineMatchScore(normalizeText(lineAt(bookmark.line + 1)), target) >= 0.9
+      ) {
+        bookmark.line += 1;
+        bookmark.column = 0;
+        bookmark.stale = undefined;
         used.add(bookmark.line);
-        if (!bookmark.stale) {
-          bookmark.stale = true;
-          dirty = true;
-        }
+        moved++;
+        dirty = true;
+        continue;
+      }
+
+      // Everything else is only *reported*: bookmarks are never re-anchored to
+      // another line that happens to contain the same text. Use "Re-align
+      // Bookmarks with Current Code" when you want them moved.
+      used.add(bookmark.line);
+      if (!bookmark.stale) {
+        bookmark.stale = true;
+        dirty = true;
       }
     }
 
-    if (moved) {
-      this.store.set(key, bookmarks.sort(byLine));
-    }
     this.lastResolveSummary = {
       at: this.lastResolveAt ?? Date.now(),
-      moved: moved ? 1 : 0,
+      moved,
       stale: bookmarks.filter((b) => b.stale).length,
     };
-    if (moved || dirty) {
+    if (dirty) {
       this.changed();
     }
   }
@@ -1193,6 +1224,8 @@ export class BookmarkManager implements vscode.Disposable {
       return;
     }
 
+    const linesBefore = bookmarks.map((bookmark) => bookmark.line).join(',');
+
     // Apply from the bottom of the document upwards so the line numbers of the
     // remaining (not yet handled) bookmarks are still valid.
     const changes = [...event.contentChanges].sort(
@@ -1200,6 +1233,16 @@ export class BookmarkManager implements vscode.Disposable {
         b.range.start.line - a.range.start.line ||
         b.range.start.character - a.range.start.character
     );
+
+    this.lastEdit = changes
+      .slice(0, 3)
+      .map((change) => {
+        const from = `${change.range.start.line + 1}:${change.range.start.character}`;
+        const to = `${change.range.end.line + 1}:${change.range.end.character}`;
+        const text = change.text === '' ? '""' : JSON.stringify(change.text.slice(0, 12));
+        return `(${from}-${to}) ${text}`;
+      })
+      .join(' | ');
 
     let current = bookmarks;
     for (const change of changes) {
@@ -1215,20 +1258,54 @@ export class BookmarkManager implements vscode.Disposable {
         } else if (bookmark.line > endLine) {
           next.push({ ...bookmark, line: bookmark.line + delta });
         } else {
-          // Bookmark inside a replaced block. Large rewrites (an AI assistant
-          // generating code, a formatter, a paste) would otherwise silently
-          // delete every bookmark in the block, so keep it and re-anchor it to
-          // the same text when that text still exists.
           const limit = Math.max(0, event.document.lineCount - 1);
-          const found = bookmark.preview
-            ? findPreviewLine(
-                event.document.lineCount,
-                (index) => event.document.lineAt(index).text,
-                bookmark.preview,
-                Math.min(startLine, limit)
-              )
-            : undefined;
-          next.push({ ...bookmark, line: Math.min(found ?? startLine, limit) });
+          // Pure insertion (no text removed): plain line arithmetic, no matching.
+          // Text inserted before the bookmark slides down and takes it along.
+          const pureInsert =
+            startLine === endLine &&
+            change.range.start.character === change.range.end.character &&
+            change.text.length > 0;
+
+          // A change spanning several lines merges the tail of `endLine` up into
+          // `startLine` (plus whatever was inserted). That covers undoing an
+          // inserted line, joining two lines and deleting a block: the bookmark
+          // still belongs to that tail and has to move with it.
+          const mergedUp = endLine > startLine && bookmark.line === endLine;
+
+          // Line breaks added before the actual code push it down, whether the
+          // editor reports that as a zero-length insertion ("\n") or as a same-line
+          // rewrite containing a line break. "Before the code" means: the caret
+          // sits on the indentation (only whitespace in front of it) — pressing
+          // Enter after the indent moves the code just like pressing it at
+          // column 0, even when the stored column is 0.
+          const lineText =
+            bookmark.line < event.document.lineCount
+              ? event.document.lineAt(bookmark.line).text
+              : '';
+          const onlyIndentBeforeCaret =
+            lineText.slice(0, Math.min(change.range.start.character, lineText.length)).trim() === '';
+
+          const addsLinesAtColumn =
+            insertedLines > 0 &&
+            change.range.start.line === bookmark.line &&
+            (change.range.start.character <= bookmark.column || onlyIndentBeforeCaret);
+
+          if (mergedUp) {
+            next.push({
+              ...bookmark,
+              line: Math.max(0, Math.min(startLine + insertedLines, limit)),
+            });
+          } else if (addsLinesAtColumn) {
+            next.push({ ...bookmark, line: Math.min(bookmark.line + insertedLines, limit) });
+          } else if (pureInsert) {
+            next.push(bookmark);
+          } else {
+            // The bookmarked text itself was edited or replaced. Never search for
+            // the same text elsewhere — with duplicate lines that silently moves
+            // the bookmark to the wrong place. Keep it here and let the
+            // verification pass flag it as stale.
+            next.push({ ...bookmark, line: Math.min(bookmark.line, limit), touched: true });
+          }
         }
       }
       current = next;
@@ -1238,6 +1315,15 @@ export class BookmarkManager implements vscode.Disposable {
     }
 
     const sorted = current.sort(byLine);
+    this.recentEdits.unshift(
+      `doc ${event.document.lineCount}L | ${this.lastEdit} | lines ${linesBefore} => ${sorted
+        .map((bookmark) => bookmark.line)
+        .join(',')}`
+    );
+    if (this.recentEdits.length > 10) {
+      this.recentEdits.length = 10;
+    }
+
     if (!sameBookmarks(bookmarks, sorted)) {
       if (sorted.length === 0) {
         this.store.delete(key);
