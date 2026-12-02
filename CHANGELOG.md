@@ -2,6 +2,14 @@
 
 All notable changes to **Bookmark Bridge** are documented in this file.
 
+## [1.5.1] - 2026-12-02
+
+### Fixed
+
+- A starred bookmark whose code snippet is missing now shows the orange **stale**
+  warning icon instead of the yellow star. The starred state stays in the tooltip
+  and in the Starred group.
+
 ## [1.5.0] - 2026-11-27
 
 ### Changed

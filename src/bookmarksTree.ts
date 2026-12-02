@@ -482,10 +482,13 @@ export class BookmarksTreeProvider implements vscode.TreeDataProvider<TreeNode>,
       Boolean
     );
     item.contextValue = ['bookmark', ...flags].join(':');
-    item.iconPath = node.starred
-      ? new vscode.ThemeIcon('star-full', new vscode.ThemeColor('charts.yellow'))
-      : node.stale
-        ? new vscode.ThemeIcon('warning', new vscode.ThemeColor('charts.orange'))
+    // A missing snippet is more important than "starred": always show the warning
+    // so the user notices the bookmark needs fixing. The star stays in the tooltip
+    // and the Starred group.
+    item.iconPath = node.stale
+      ? new vscode.ThemeIcon('warning', new vscode.ThemeColor('charts.orange'))
+      : node.starred
+        ? new vscode.ThemeIcon('star-full', new vscode.ThemeColor('charts.yellow'))
         : new vscode.ThemeIcon('bookmark');
     item.tooltip = new vscode.MarkdownString(
       [
