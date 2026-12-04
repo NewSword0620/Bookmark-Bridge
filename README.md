@@ -59,8 +59,9 @@ Bookmark Bridge closes that loop:
   bookmark (`path:line` next to each entry).
 * **Bookmarks survive edits**: line numbers follow inserted/removed lines and file
   renames. A bookmark whose line is edited keeps its position and is flagged
-  **stale** (orange ⚠) — it never jumps to another line that happens to contain
-  the same text.
+  **stale** (orange ⚠) as soon as the line differs from the stored snippet — even a
+  trailing comment counts. Indentation and surrounding whitespace are ignored. It
+  never jumps to another line that happens to contain the same text.
 * **Re-align Bookmarks with Current Code** is the explicit way to move bookmarks
   back onto their code (it matches the stored snippet); nothing is moved behind
   your back.

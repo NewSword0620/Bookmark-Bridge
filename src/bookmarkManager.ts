@@ -138,6 +138,26 @@ function previewNeedle(preview: string): string {
   return normalizeText(preview).replace(TRAILING_ELLIPSIS, '').trim();
 }
 
+/**
+ * True when the line still holds exactly the stored snippet. Whitespace and
+ * indentation are ignored (the snippet is stored trimmed), but any other change —
+ * including text appended at the end of the line — means the bookmark is stale.
+ * A snippet that was stored truncated (it ends with an ellipsis) may only be
+ * compared as a prefix, since the rest of the line was never saved.
+ */
+function lineHoldsPreview(lineText: string, preview: string | undefined): boolean {
+  const raw = (preview ?? '').trim();
+  const target = previewNeedle(raw);
+  if (!target) {
+    return true;
+  }
+  const text = normalizeText(lineText);
+  if (text === target) {
+    return true;
+  }
+  return TRAILING_ELLIPSIS.test(raw) && text.startsWith(target);
+}
+
 function findPreviewLine(
   lineCount: number,
   lineAt: (index: number) => string,
@@ -150,18 +170,16 @@ function findPreviewLine(
   }
 
   let best: number | undefined;
-  let bestScore = 0;
   let bestDistance = Number.POSITIVE_INFINITY;
 
   for (let index = 0; index < lineCount; index++) {
-    const text = normalizeText(lineAt(index));
-    const score = lineMatchScore(text, target);
-    if (score === 0) {
+    // Only a line that holds the snippet exactly counts — a line that merely
+    // starts with it (edited further on) is not "the same code" any more.
+    if (!lineHoldsPreview(lineAt(index), preview)) {
       continue;
     }
     const distance = Math.abs(index - prefer);
-    if (score > bestScore || (score === bestScore && distance < bestDistance)) {
-      bestScore = score;
+    if (distance < bestDistance) {
       bestDistance = distance;
       best = index;
     }
@@ -635,8 +653,7 @@ export class BookmarkManager implements vscode.Disposable {
           used.add(bookmark.line);
           continue;
         }
-        const score = lineMatchScore(normalizeText(lines[bookmark.line] ?? ''), target);
-        if (score >= 0.9) {
+        if (lineHoldsPreview(lines[bookmark.line] ?? '', bookmark.preview)) {
           keep.add(bookmark);
           used.add(bookmark.line);
           bookmark.stale = undefined;
@@ -736,7 +753,9 @@ export class BookmarkManager implements vscode.Disposable {
     for (const bookmark of this.get(key)) {
       const target = previewNeedle(bookmark.preview ?? '');
       const actual = bookmark.line < lineCount ? lineAt(bookmark.line).trim() : '<line out of range>';
-      const score = target ? lineMatchScore(normalizeText(actual), target) : -1;
+      const holds = bookmark.line < lineCount
+        ? lineHoldsPreview(lineAt(bookmark.line), bookmark.preview)
+        : false;
       const found = target
         ? findPreviewLine(lineCount, lineAt, bookmark.preview ?? '', bookmark.line)
         : undefined;
@@ -745,8 +764,8 @@ export class BookmarkManager implements vscode.Disposable {
           `line ${bookmark.line + 1}`,
           `preview "${bookmark.preview ?? ''}"`,
           `actual "${actual}"`,
-          `score ${score.toFixed(2)}`,
-          `match ${found === undefined ? 'none' : String(found + 1)}`,
+          `line ${holds ? 'matches' : 'differs'}`,
+          `same code found at ${found === undefined ? 'none' : String(found + 1)}`,
           `stale ${bookmark.stale ? 'yes' : 'no'}`,
         ].join(' | ')
       );
@@ -1142,7 +1161,7 @@ export class BookmarkManager implements vscode.Disposable {
       if (bookmark.line >= lineCount) {
         continue;
       }
-      if (lineMatchScore(normalizeText(lineAt(bookmark.line)), target) >= 0.9) {
+      if (lineHoldsPreview(lineAt(bookmark.line), bookmark.preview)) {
         keep.add(bookmark);
         bookmark.touched = undefined;
       }
@@ -1177,7 +1196,7 @@ export class BookmarkManager implements vscode.Disposable {
         normalizeText(lineAt(bookmark.line)) === '' &&
         bookmark.line + 1 < lineCount &&
         !used.has(bookmark.line + 1) &&
-        lineMatchScore(normalizeText(lineAt(bookmark.line + 1)), target) >= 0.9
+        lineHoldsPreview(lineAt(bookmark.line + 1), bookmark.preview)
       ) {
         bookmark.line += 1;
         bookmark.column = 0;

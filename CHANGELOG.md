@@ -2,6 +2,21 @@
 
 All notable changes to **Bookmark Bridge** are documented in this file.
 
+## [1.5.2] - 2026-12-03
+
+### Changed
+
+- A bookmark is flagged **stale as soon as its line differs from the stored
+  snippet** — including text appended at the end of the line or a trailing comment.
+  Such lines used to be treated as "close enough" and showed no warning. Whitespace
+  and indentation are still ignored, and a snippet that was stored truncated (it
+  ends with `…`) is still compared as a prefix.
+
+### Fixed
+
+- *Re-align Bookmarks with Current Code* only moves a bookmark onto a line that
+  holds the snippet exactly, instead of onto a line that merely starts the same.
+
 ## [1.5.1] - 2026-12-02
 
 ### Changed
